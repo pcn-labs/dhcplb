@@ -68,11 +68,21 @@ func (s *Server) handleConnection(ctx context.Context) {
 }
 
 func selectDestinationServer(config *Config, message *DHCPMessage) (*DHCPServer, error) {
+	// MAC override is most specific — check first.
 	server, err := handleOverride(config, message)
 	if err != nil {
-		glog.Errorf("Error handling override, drop due to: %s", err)
+		glog.Errorf("Error handling MAC override, drop due to: %s", err)
 		return nil, err
 	}
+	// Subnet override — checked only when no MAC override matched.
+	if server == nil {
+		server, err = handleSubnetOverride(config, message)
+		if err != nil {
+			glog.Errorf("Error handling subnet override, drop due to: %s", err)
+			return nil, err
+		}
+	}
+	// Fall back to normal load-balanced selection.
 	if server == nil {
 		server, err = config.Algorithm.SelectRatioBasedDhcpServer(message)
 	}
@@ -116,6 +126,52 @@ func handleOverride(config *Config, message *DHCPMessage) (*DHCPServer, error) {
 			return server, nil
 		}
 		glog.Infof("Override didn't have host or tier, this shouldn't happen, proceeding with normal server selection")
+	}
+	return nil, nil
+}
+
+func handleSubnetOverride(config *Config, message *DHCPMessage) (*DHCPServer, error) {
+	// Subnet overrides match on the relay agent IP. An absent or unspecified
+	// gateway (e.g. a non-relayed DHCPv4 packet with giaddr 0.0.0.0) carries no
+	// relay information, so it never matches — not even a 0.0.0.0/0 rule.
+	if message.GatewayIP == nil || message.GatewayIP.IsUnspecified() || len(config.SubnetOverrides) == 0 {
+		return nil, nil
+	}
+	// SubnetOverrides is sorted longest-prefix-first, so the first match is
+	// the most specific subnet.
+	for _, so := range config.SubnetOverrides {
+		if !so.Network.Contains(message.GatewayIP) {
+			continue
+		}
+		override := so.Override
+		if override.Expiration != "" {
+			expiration, err := time.Parse("2006/01/02 15:04 -0700", override.Expiration)
+			if err != nil {
+				glog.Errorf("Could not parse subnet override expiration for %s: %s", so.Network, err)
+				// Skip this rule but keep checking less-specific subnets.
+				continue
+			}
+			if time.Now().After(expiration) {
+				glog.Errorf("Subnet override for %s expired on %s, ignoring", so.Network, expiration.Local())
+				// Fall through to the next (less-specific) matching subnet.
+				continue
+			}
+		}
+		glog.Infof("Found subnet override for %s matching gateway %s", so.Network, message.GatewayIP)
+		var server *DHCPServer
+		var err error
+		if len(override.Host) > 0 {
+			server, err = handleHostOverride(config, override.Host)
+		} else if len(override.Tier) > 0 {
+			server, err = handleTierOverride(config, override.Tier, message)
+		}
+		if err != nil {
+			return nil, err
+		}
+		if server != nil {
+			return server, nil
+		}
+		glog.Infof("Subnet override for %s didn't have host or tier, proceeding with normal server selection", so.Network)
 	}
 	return nil, nil
 }
@@ -191,6 +247,7 @@ func (s *Server) handleRawPacketV4(ctx context.Context, buffer []byte, peer *net
 	message.Peer = peer
 	message.ClientID = packet.ClientHWAddr
 	message.Mac = packet.ClientHWAddr
+	message.GatewayIP = packet.GatewayIPAddr
 	if vd, err := ztpv4.ParseVendorData(packet); err != nil {
 		glog.V(2).Infof("error parsing vendor data: %s", err)
 	} else {
@@ -264,6 +321,7 @@ func (s *Server) handleRawPacketV6(ctx context.Context, buffer []byte, peer *net
 	}
 	message.XID = msg.TransactionID[:]
 	message.Peer = peer
+	message.GatewayIP = peer.IP
 
 	duid := msg.Options.ClientID()
 	if duid == nil {

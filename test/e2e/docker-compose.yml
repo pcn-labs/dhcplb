@@ -1,0 +1,105 @@
+name: dhcplb-e2e
+
+# End-to-end routing test for dhcplb's MAC / subnet overrides.
+#
+# Topology (all on a fixed bridge so overrides can reference static IPs):
+#   runner  172.28.0.20  crafts DISCOVERs, sends to dhcplb, checks results
+#   dhcplb  172.28.0.10  v4 relay under test
+#   backend1 172.28.0.11 MAC-override + expired-/26 target
+#   backend2 172.28.0.12 subnet 10.1.2.0/25 target
+#   backend3 172.28.0.13 subnet 10.0.0.0/8 target
+#   backend-lb 172.28.0.14 load-balanced default (hosts-v4.txt)
+#
+# Backends record every packet they receive to the shared /data volume;
+# the runner reads it and asserts each packet reached the expected backend.
+
+x-backend: &backend
+  build:
+    context: ../..
+    dockerfile: test/e2e/Dockerfile
+    args:
+      PKG: backend
+  volumes:
+    - data:/data
+  restart: unless-stopped
+
+services:
+  backend1:
+    <<: *backend
+    environment:
+      BACKEND_NAME: backend1
+    networks:
+      dhcpnet:
+        ipv4_address: 172.28.0.11
+
+  backend2:
+    <<: *backend
+    environment:
+      BACKEND_NAME: backend2
+    networks:
+      dhcpnet:
+        ipv4_address: 172.28.0.12
+
+  backend3:
+    <<: *backend
+    environment:
+      BACKEND_NAME: backend3
+    networks:
+      dhcpnet:
+        ipv4_address: 172.28.0.13
+
+  backend-lb:
+    <<: *backend
+    environment:
+      BACKEND_NAME: backend-lb
+    networks:
+      dhcpnet:
+        ipv4_address: 172.28.0.14
+
+  dhcplb:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    # Bind the privileged DHCP port; the image's non-root user cannot.
+    user: root
+    command:
+      - "-config=/etc/dhcplb/config.json"
+      - "-overrides=/etc/dhcplb/overrides.json"
+      - "-version=4"
+    volumes:
+      - ./config.json:/etc/dhcplb/config.json:ro
+      - ./overrides.json:/etc/dhcplb/overrides.json:ro
+      - ./hosts-v4.txt:/etc/dhcplb/hosts-v4.txt:ro
+    depends_on:
+      - backend1
+      - backend2
+      - backend3
+      - backend-lb
+    networks:
+      dhcpnet:
+        ipv4_address: 172.28.0.10
+
+  runner:
+    build:
+      context: ../..
+      dockerfile: test/e2e/Dockerfile
+      args:
+        PKG: runner
+    environment:
+      DHCPLB_ADDR: 172.28.0.10:67
+    volumes:
+      - data:/data
+    depends_on:
+      - dhcplb
+    networks:
+      dhcpnet:
+        ipv4_address: 172.28.0.20
+
+volumes:
+  data:
+
+networks:
+  dhcpnet:
+    ipam:
+      config:
+        - subnet: 172.28.0.0/16

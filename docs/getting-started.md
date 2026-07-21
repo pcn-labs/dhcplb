@@ -24,11 +24,22 @@ Configuration is provided to the program via a JSON file
 
 ## Overrides
 
-`dhcplb` supports configurable overrides for individual machines. A MAC address
-can be configured to point to a specific DHCP server IP or to a "tier" (group)
-of servers.
+`dhcplb` supports configurable overrides to route specific DHCP requests to a
+particular server IP or to a "tier" (group) of servers, bypassing the normal
+load-balancing algorithm. Overrides are evaluated in order of specificity:
+
+1. **MAC address** — most specific; matched against the client hardware address
+2. **Subnet** — matched against the relay agent IP (giaddr for DHCPv4, relay
+   peer IP for DHCPv6); the most specific (longest-prefix) matching subnet wins
+3. **Normal load balancing** — used when no override matches
+
 Overrides are defined in a JSON file and the path is passed to `dhcplb` as the
-command-line arg `-overrides`.
+command-line arg `-overrides`. The file is hot-reloaded on change without
+restarting the server.
+
+### MAC Address Overrides
+
+A MAC address can be mapped to a specific server host or tier:
 
 ```javascript
 {
@@ -51,24 +62,77 @@ will be sent to the DHCP server at `173.252.90.132`, and requests from MAC
 be picked according to the balancing algorithm's selection from the list of
 servers returned by the `GetServersFromTier(tier string)` function of the
 `DHCPServerSourcer` being used).
-Overrides may be associated with an expiration timestamp in the form
-"YYYY/MM/DD HH:MM TIMEZONE_OFFSET", where TIMEZONE_OFFSET is
-the timezone offset with respect to UTC. `dhcplb` will convert the timestamp
-in the local timezone and ignore expired overrides.
+
+### Subnet Overrides
+
+Entire IP subnets (in CIDR notation) can be mapped to a specific server host
+or tier. This is useful for routing all clients behind a particular relay agent
+or network segment to a specific backend server.
+
+For DHCPv4, subnet matching is performed against the **relay agent IP** (`giaddr`
+field in the DHCP packet), which is set automatically by relay agents and
+identifies the subnet the client is on. For DHCPv6, matching is performed
+against the **relay's source IP address**.
+
+When multiple subnet rules match, the **most specific (longest prefix) subnet
+wins**. For example, a `/25` rule takes precedence over a `/8` rule for addresses
+that fall in both ranges. Sorting is applied automatically at config load time.
+
+Subnet overrides are defined in `v4_subnets` and `v6_subnets` arrays:
+
+```javascript
+{
+  "v4": { },
+  "v4_subnets": [
+    {
+      "subnet": "10.1.2.0/25",
+      "host": "10.0.0.3"
+    },
+    {
+      "subnet": "10.0.0.0/8",
+      "tier": "myGroup"
+    },
+    {
+      "subnet": "192.168.1.0/24",
+      "host": "10.0.0.2"
+    }
+  ],
+  "v6": { },
+  "v6_subnets": []
+}
+```
+
+With this configuration, relay agents in `10.1.2.0/25` are routed to
+`10.0.0.3` (the `/25` beats the `/8` for those addresses), relay agents
+anywhere else in `10.0.0.0/8` are load-balanced across `myGroup`, and relay
+agents in `192.168.1.0/24` are routed to `10.0.0.2`. All other traffic falls
+through to normal load balancing.
+
+### Expiration
+
+Any override — MAC or subnet — may include an optional expiration timestamp in
+the format `"YYYY/MM/DD HH:MM TIMEZONE_OFFSET"`, where `TIMEZONE_OFFSET` is
+the UTC offset (e.g. `+0000` for UTC). `dhcplb` will convert the timestamp to
+local time and ignore the override once it has expired, falling back to the next
+matching rule or normal load balancing.
 
 ```javascript
 {
   "v4": {
     "12:34:56:78:90:ab": {
         "host": "173.252.90.132",
-        "expiration": "2017/05/06 14:00 +0000"
-    },
-    "fe:dc:ba:09:87:65": {
-        "tier": "myGroup"
+        "expiration": "2027/05/06 14:00 +0000"
     }
   },
-  "v6": {
-  }
+  "v4_subnets": [
+    {
+      "subnet": "192.168.1.0/24",
+      "host": "10.0.0.2",
+      "expiration": "2027/05/06 14:00 +0000"
+    }
+  ],
+  "v6": { },
+  "v6_subnets": []
 }
 ```
 

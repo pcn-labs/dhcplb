@@ -13,6 +13,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -42,6 +43,7 @@ type Config struct {
 	HostSourcer          DHCPServerSourcer
 	RCRatio              uint32
 	Overrides            map[string]Override
+	SubnetOverrides      []SubnetOverride
 	Extras               interface{}
 	CacheSize            int
 	CacheRate            int
@@ -58,11 +60,28 @@ type Override struct {
 	Expiration string `json:"expiration"`
 }
 
+// SubnetOverride pairs a parsed CIDR network with its Override rule.
+type SubnetOverride struct {
+	Network  *net.IPNet
+	Override Override
+}
+
+// subnetEntry is the JSON representation of a subnet override before parsing.
+type subnetEntry struct {
+	Subnet     string `json:"subnet"`
+	Host       string `json:"host"`
+	Tier       string `json:"tier"`
+	Expiration string `json:"expiration"`
+}
+
 // Overrides is a struct that holds v4 and v6 list of overrides.
-// The keys of the map are mac addresses.
+// The keys of the MAC maps are MAC address strings.
+// The subnet slices hold CIDR-based overrides matched longest-prefix-first.
 type Overrides struct {
-	V4 map[string]Override `json:"v4"`
-	V6 map[string]Override `json:"v6"`
+	V4        map[string]Override `json:"v4"`
+	V6        map[string]Override `json:"v6"`
+	V4Subnets []subnetEntry       `json:"v4_subnets"`
+	V6Subnets []subnetEntry       `json:"v6_subnets"`
 }
 
 // LoadConfig will take the path of the json file, the path of the override json
@@ -101,18 +120,20 @@ func ParseConfig(jsonConfig, jsonOverrides []byte, version int, provider ConfigP
 	}
 
 	var overrides map[string]Override
+	var subnetOverrides []SubnetOverride
 	if len(jsonOverrides) == 0 {
 		overrides = make(map[string]Override)
+		subnetOverrides = []SubnetOverride{}
 	} else {
 		var err error
-		overrides, err = parseOverrides(jsonOverrides, version)
+		overrides, subnetOverrides, err = parseOverrides(jsonOverrides, version)
 		if err != nil {
 			glog.Errorf("Failed to load overrides: %s", err)
 			return nil, err
 		}
 	}
-	glog.Infof("Loaded %d override(s)", len(overrides))
-	return newConfig(&spec, overrides, provider)
+	glog.Infof("Loaded %d MAC override(s) and %d subnet override(s)", len(overrides), len(subnetOverrides))
+	return newConfig(&spec, overrides, subnetOverrides, provider)
 }
 
 // WatchConfig will keep watching for changes to both config and override json
@@ -277,7 +298,7 @@ func (c *configSpec) algorithm(provider ConfigProvider) (DHCPBalancingAlgorithm,
 	return lb, nil
 }
 
-func newConfig(spec *configSpec, overrides map[string]Override, provider ConfigProvider) (*Config, error) {
+func newConfig(spec *configSpec, overrides map[string]Override, subnetOverrides []SubnetOverride, provider ConfigProvider) (*Config, error) {
 	if spec.Version != 4 && spec.Version != 6 {
 		return nil, fmt.Errorf("supported version: 4, 6 - not %d", spec.Version)
 	}
@@ -317,31 +338,88 @@ func newConfig(spec *configSpec, overrides map[string]Override, provider ConfigP
 		Algorithm: algo,
 		ServerUpdateInterval: time.Duration(
 			spec.UpdateServerInterval) * time.Second,
-		PacketBufSize: spec.PacketBufSize,
-		Handler:       handler,
-		HostSourcer:   sourcer,
-		RCRatio:       spec.RCRatio,
-		Overrides:     overrides,
-		Extras:        extras,
-		CacheSize:     spec.CacheSize,
-		CacheRate:     spec.CacheRate,
-		Rate:          spec.Rate,
-		ReplyAddr:     &net.UDPAddr{IP: net.ParseIP(spec.ReplyAddr)},
+		PacketBufSize:   spec.PacketBufSize,
+		Handler:         handler,
+		HostSourcer:     sourcer,
+		RCRatio:         spec.RCRatio,
+		Overrides:       overrides,
+		SubnetOverrides: subnetOverrides,
+		Extras:          extras,
+		CacheSize:       spec.CacheSize,
+		CacheRate:       spec.CacheRate,
+		Rate:            spec.Rate,
+		ReplyAddr:       &net.UDPAddr{IP: net.ParseIP(spec.ReplyAddr)},
 	}, nil
 }
 
-func parseOverrides(file []byte, version int) (map[string]Override, error) {
-	overrides := Overrides{}
-	err := json.Unmarshal(file, &overrides)
-	if err != nil {
+func parseOverrides(file []byte, version int) (map[string]Override, []SubnetOverride, error) {
+	var raw Overrides
+	if err := json.Unmarshal(file, &raw); err != nil {
 		glog.Errorf("Failed to parse JSON: %s", err)
-		return nil, err
+		return nil, nil, err
 	}
+
+	var macMap map[string]Override
+	var rawSubnets []subnetEntry
 	switch version {
 	case 4:
-		return overrides.V4, nil
+		macMap = raw.V4
+		rawSubnets = raw.V4Subnets
 	case 6:
-		return overrides.V6, nil
+		macMap = raw.V6
+		rawSubnets = raw.V6Subnets
+	default:
+		return nil, nil, fmt.Errorf("unsupported version %d, must be 4|6", version)
 	}
-	return nil, fmt.Errorf("unsupported version %d, must be 4|6", version)
+
+	// Validate MAC overrides: every rule must route somewhere and any host must
+	// be a parseable IP. Catching this at load time fails a bad overrides file
+	// fast instead of silently dropping matching traffic in production.
+	for mac, o := range macMap {
+		if err := validateOverride(o); err != nil {
+			return nil, nil, fmt.Errorf("invalid override for MAC %q: %w", mac, err)
+		}
+	}
+
+	subnets := make([]SubnetOverride, 0, len(rawSubnets))
+	for _, e := range rawSubnets {
+		_, network, err := net.ParseCIDR(e.Subnet)
+		if err != nil {
+			return nil, nil, fmt.Errorf("invalid subnet %q: %w", e.Subnet, err)
+		}
+		o := Override{
+			Host:       e.Host,
+			Tier:       e.Tier,
+			Expiration: e.Expiration,
+		}
+		if err := validateOverride(o); err != nil {
+			return nil, nil, fmt.Errorf("invalid override for subnet %q: %w", e.Subnet, err)
+		}
+		subnets = append(subnets, SubnetOverride{
+			Network:  network,
+			Override: o,
+		})
+	}
+	// Sort longest prefix first so the most specific subnet wins. SliceStable
+	// keeps the file order on equal-prefix ties, so the first rule wins
+	// deterministically across reloads.
+	sort.SliceStable(subnets, func(i, j int) bool {
+		si, _ := subnets[i].Network.Mask.Size()
+		sj, _ := subnets[j].Network.Mask.Size()
+		return si > sj
+	})
+
+	return macMap, subnets, nil
+}
+
+// validateOverride checks that an override rule routes somewhere (host or tier)
+// and that a host, if given, is a parseable IP address.
+func validateOverride(o Override) error {
+	if o.Host == "" && o.Tier == "" {
+		return fmt.Errorf("override has neither host nor tier")
+	}
+	if o.Host != "" && net.ParseIP(o.Host) == nil {
+		return fmt.Errorf("host %q is not a valid IP address", o.Host)
+	}
+	return nil
 }

@@ -17,11 +17,12 @@ import (
 
 // DHCPMessage represents coordinates of a dhcp message.
 type DHCPMessage struct {
-	XID      []byte
-	Peer     *net.UDPAddr
-	ClientID []byte
-	Mac      net.HardwareAddr
-	Serial   string
+	XID       []byte
+	Peer      *net.UDPAddr
+	ClientID  []byte
+	Mac       net.HardwareAddr
+	Serial    string
+	GatewayIP net.IP // giaddr for v4 (relay agent IP), peer IP for v6
 }
 
 // DHCPBalancingAlgorithm defines an interface for load balancing algorithms.
