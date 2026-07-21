@@ -1,0 +1,7 @@
+.git
+.github
+docs
+vagrant
+*.md
+Dockerfile
+.dockerignore
