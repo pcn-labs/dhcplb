@@ -71,8 +71,19 @@ or network segment to a specific backend server.
 
 For DHCPv4, subnet matching is performed against the **relay agent IP** (`giaddr`
 field in the DHCP packet), which is set automatically by relay agents and
-identifies the subnet the client is on. For DHCPv6, matching is performed
-against the **relay's source IP address**.
+identifies the subnet the client is on. A packet with no relay information —
+`giaddr` of `0.0.0.0`, as sent by a client talking to `dhcplb` directly — never
+matches a subnet rule, not even a `0.0.0.0/0` catch-all.
+
+For DHCPv6 there is no `giaddr` field, so matching is performed against the
+**source address of the packet dhcplb received**. For a message forwarded by a
+relay that is the relay's own address, which mirrors the DHCPv4 behaviour. For a
+message sent directly by a client — a non-relayed `Solicit` — it is the
+*client's* address, typically link-local. There is no v6 equivalent of DHCPv4's
+`giaddr = 0.0.0.0`, so `dhcplb` cannot distinguish the two cases; write
+`v6_subnets` rules that only cover relay addresses if you do not want direct
+clients matching them. The unspecified address `::` never matches, just as
+`0.0.0.0` never does.
 
 When multiple subnet rules match, the **most specific (longest prefix) subnet
 wins**. For example, a `/25` rule takes precedence over a `/8` rule for addresses
@@ -114,7 +125,30 @@ Any override — MAC or subnet — may include an optional expiration timestamp 
 the format `"YYYY/MM/DD HH:MM TIMEZONE_OFFSET"`, where `TIMEZONE_OFFSET` is
 the UTC offset (e.g. `+0000` for UTC). `dhcplb` will convert the timestamp to
 local time and ignore the override once it has expired, falling back to the next
-matching rule or normal load balancing.
+matching rule or normal load balancing. A timestamp that cannot be parsed is
+treated the same way as an expired one: the rule is skipped and the search
+continues.
+
+### Validation
+
+The overrides file is validated when it is loaded. `dhcplb` refuses to start if
+any rule is malformed, and an invalid file is rejected on reload while the
+running relay keeps serving its previous configuration.
+
+- Every rule must specify a `host` or a `tier`. If both are given, `host` wins.
+- A `host` must be a valid IP address of the running address family: an IPv4
+  address when `dhcplb` runs with `-version=4`, an IPv6 address with `-version=6`.
+- A `subnet` must be a CIDR of the running address family. A v6 CIDR under
+  `v4_subnets` is an error rather than a rule that silently never matches.
+- The same subnet may not appear twice. Two rules of identical specificity have
+  no meaningful winner, so a duplicate is a configuration error. Note that host
+  bits are ignored when comparing, so `10.1.2.0/24` and `10.1.2.99/24` are the
+  same subnet and count as a duplicate.
+- MAC keys may be written in any form `net.ParseMAC` accepts —
+  `aa:bb:cc:dd:ee:ff`, `AA:BB:CC:DD:EE:FF`, or `aa-bb-cc-dd-ee-ff` — and are
+  normalised internally, so case and separator no longer affect whether a rule
+  matches. Two keys that normalise to the same address are an error, because
+  which one wins would otherwise be arbitrary.
 
 ```javascript
 {

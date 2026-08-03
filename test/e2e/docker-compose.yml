@@ -60,8 +60,6 @@ services:
     build:
       context: ../..
       dockerfile: Dockerfile
-    # Bind the privileged DHCP port; the image's non-root user cannot.
-    user: root
     command:
       - "-config=/etc/dhcplb/config.json"
       - "-overrides=/etc/dhcplb/overrides.json"

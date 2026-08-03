@@ -16,13 +16,35 @@ runs the topology, prints the `dhcplb` logs, and tears everything down
 
 ## What it checks
 
-| Case                | Input                          | Expected backend | Exercises                                  |
-|---------------------|--------------------------------|------------------|--------------------------------------------|
-| mac-override        | MAC `02:00:00:00:00:aa`        | backend1         | MAC override → host                        |
-| subnet-/25          | giaddr `10.1.2.5`              | backend2         | longest-prefix subnet wins (/25 over /8)   |
-| subnet-/8           | giaddr `10.9.9.9`             | backend3         | broader subnet match                       |
-| lb-default          | giaddr `172.31.0.9`           | backend-lb       | no override → normal load balancing        |
-| expired-fallthrough | giaddr `10.1.2.6`            | backend2         | expired /26 falls through to live /25      |
+| Case                    | Input                     | Expected backend | Exercises                                            |
+|-------------------------|---------------------------|------------------|------------------------------------------------------|
+| mac-override            | MAC `02:00:00:00:00:aa`   | backend1         | MAC override → host                                  |
+| subnet-/25              | giaddr `10.1.2.5`         | backend2         | longest-prefix subnet wins (/25 over /8)             |
+| subnet-/8               | giaddr `10.9.9.9`         | backend3         | broader subnet match                                 |
+| lb-default              | giaddr `172.31.0.9`       | backend-lb       | no override → normal load balancing                  |
+| expired-fallthrough     | giaddr `10.1.2.6`         | backend2         | expired /26 falls through to live /25                |
+| mac-override-normalised | MAC `02:00:00:00:00:aa`   | backend1         | MAC key normalisation (written `02-00-00-00-00-AA`)  |
+| unspecified-giaddr      | giaddr `0.0.0.0`          | backend-lb       | no relay info → no subnet match, load balanced       |
+
+The MAC override in [overrides.json](overrides.json) is deliberately spelled
+`02-00-00-00-00-AA` — uppercase and dash-separated — while the packets carry
+`02:00:00:00:00:aa`. Before MAC keys were normalised at load time this rule
+matched nothing at all, so both MAC cases guard that fix.
+
+Duplicate subnet CIDRs are a load-time error, so they cannot be exercised
+through this harness; the relay simply refuses to start. That path is covered by
+`TestParseOverridesRejectsDuplicateSubnet` in `../../lib/config_test.go`, and can
+be checked against the real image with:
+
+```sh
+printf '%s' '{"v4":{},"v4_subnets":[
+  {"subnet":"10.1.2.0/25","host":"10.0.0.1"},
+  {"subnet":"10.1.2.0/25","host":"10.0.0.2"}],"v6":{},"v6_subnets":[]}' > /tmp/dup.json
+docker build -t dhcplb:dupcheck ../..
+docker run --rm -v /tmp/dup.json:/etc/dhcplb/overrides.json:ro dhcplb:dupcheck \
+  -config=/etc/dhcplb/config.json -overrides=/etc/dhcplb/overrides.json -logtostderr
+# exits 2: invalid override for subnet "10.1.2.0/25": ... duplicate prefix
+```
 
 See [config.json](config.json), [overrides.json](overrides.json), and
 [hosts-v4.txt](hosts-v4.txt) for the relay's configuration, and

@@ -89,91 +89,69 @@ func selectDestinationServer(config *Config, message *DHCPMessage) (*DHCPServer,
 	return server, err
 }
 
-func handleOverride(config *Config, message *DHCPMessage) (*DHCPServer, error) {
-	if override, ok := config.Overrides[message.Mac.String()]; ok {
-		// Checking if override is expired. If so, ignore it. Expiration field should
-		// be a timestamp in the following format "2006/01/02 15:04 -0700".
-		// For example, a timestamp in UTC would look as follows: "2017/05/06 14:00 +0000".
-		var err error
-		var expiration time.Time
-		if override.Expiration != "" {
-			expiration, err = time.Parse("2006/01/02 15:04 -0700", override.Expiration)
-			if err != nil {
-				glog.Errorf("Could not parse override expiration for MAC %s: %s", message.Mac.String(), err.Error())
-				return nil, nil
-			}
-			if time.Now().After(expiration) {
-				glog.Errorf("Override rule for MAC %s expired on %s, ignoring", message.Mac.String(), expiration.Local())
-				return nil, nil
-			}
-		}
-		if override.Expiration == "" {
-			glog.Infof("Found override rule for %s without expiration", message.Mac.String())
-		} else {
-			glog.Infof("Found override rule for %s, it will expire on %s", message.Mac.String(), expiration.Local())
-		}
+// expirationLayout is the timestamp format used by override expiration fields,
+// e.g. "2017/05/06 14:00 +0000".
+const expirationLayout = "2006/01/02 15:04 -0700"
 
-		var server *DHCPServer
-		if len(override.Host) > 0 {
-			server, err = handleHostOverride(config, override.Host)
-		} else if len(override.Tier) > 0 {
-			server, err = handleTierOverride(config, override.Tier, message)
-		}
-		if err != nil {
-			return nil, err
-		}
-		if server != nil {
-			return server, nil
-		}
-		glog.Infof("Override didn't have host or tier, this shouldn't happen, proceeding with normal server selection")
+// overrideActive reports whether an override may be used right now, logging why
+// when it may not. An override with no expiration is always active; one whose
+// expiration cannot be parsed or has already passed is not, and the caller
+// should continue looking for a less specific rule.
+func overrideActive(o Override, kind string, id fmt.Stringer) bool {
+	if o.Expiration == "" {
+		return true
 	}
-	return nil, nil
+	expiration, err := time.Parse(expirationLayout, o.Expiration)
+	if err != nil {
+		glog.Errorf("Could not parse %s override expiration for %s: %s", kind, id, err)
+		return false
+	}
+	if time.Now().After(expiration) {
+		glog.Errorf("%s override for %s expired on %s, ignoring", kind, id, expiration.Local())
+		return false
+	}
+	return true
+}
+
+// serverForOverride resolves an override to a concrete server. Load-time
+// validation guarantees at least one of Host or Tier is set, with Host winning.
+func serverForOverride(config *Config, o Override, message *DHCPMessage) (*DHCPServer, error) {
+	if o.Host != "" {
+		return handleHostOverride(config, o.Host)
+	}
+	return handleTierOverride(config, o.Tier, message)
+}
+
+func handleOverride(config *Config, message *DHCPMessage) (*DHCPServer, error) {
+	override, ok := config.Overrides[message.Mac.String()]
+	if !ok {
+		return nil, nil
+	}
+	if !overrideActive(override, "MAC", message.Mac) {
+		return nil, nil
+	}
+	glog.Infof("Found override rule for MAC %s", message.Mac)
+	return serverForOverride(config, override, message)
 }
 
 func handleSubnetOverride(config *Config, message *DHCPMessage) (*DHCPServer, error) {
 	// Subnet overrides match on the relay agent IP. An absent or unspecified
 	// gateway (e.g. a non-relayed DHCPv4 packet with giaddr 0.0.0.0) carries no
 	// relay information, so it never matches — not even a 0.0.0.0/0 rule.
-	if message.GatewayIP == nil || message.GatewayIP.IsUnspecified() || len(config.SubnetOverrides) == 0 {
+	if message.GatewayIP == nil || message.GatewayIP.IsUnspecified() ||
+		config.SubnetOverrides == nil || config.SubnetOverrides.Len() == 0 {
 		return nil, nil
 	}
-	// SubnetOverrides is sorted longest-prefix-first, so the first match is
-	// the most specific subnet.
-	for _, so := range config.SubnetOverrides {
-		if !so.Network.Contains(message.GatewayIP) {
-			continue
-		}
-		override := so.Override
-		if override.Expiration != "" {
-			expiration, err := time.Parse("2006/01/02 15:04 -0700", override.Expiration)
-			if err != nil {
-				glog.Errorf("Could not parse subnet override expiration for %s: %s", so.Network, err)
-				// Skip this rule but keep checking less-specific subnets.
-				continue
-			}
-			if time.Now().After(expiration) {
-				glog.Errorf("Subnet override for %s expired on %s, ignoring", so.Network, expiration.Local())
-				// Fall through to the next (less-specific) matching subnet.
-				continue
-			}
-		}
-		glog.Infof("Found subnet override for %s matching gateway %s", so.Network, message.GatewayIP)
-		var server *DHCPServer
-		var err error
-		if len(override.Host) > 0 {
-			server, err = handleHostOverride(config, override.Host)
-		} else if len(override.Tier) > 0 {
-			server, err = handleTierOverride(config, override.Tier, message)
-		}
-		if err != nil {
-			return nil, err
-		}
-		if server != nil {
-			return server, nil
-		}
-		glog.Infof("Subnet override for %s didn't have host or tier, proceeding with normal server selection", so.Network)
+	// MatchAll visits containing subnets longest-prefix-first; rejecting an
+	// expired rule lets a less-specific live rule still apply.
+	so, ok := config.SubnetOverrides.MatchAll(message.GatewayIP, func(c SubnetOverride) bool {
+		return overrideActive(c.Override, "Subnet", c.Network)
+	})
+	if !ok {
+		return nil, nil
 	}
-	return nil, nil
+	glog.Infof("Found subnet override for %s matching gateway %s", so.Network, message.GatewayIP)
+	return serverForOverride(config, so.Override, message)
 }
 
 func handleHostOverride(config *Config, host string) (*DHCPServer, error) {

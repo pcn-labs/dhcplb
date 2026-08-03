@@ -52,6 +52,12 @@ var cases = []testCase{
 	// 10.1.2.6 is in the expired /26 (-> backend1) and the live /25 (-> backend2).
 	// The expired, more-specific rule must fall through to the /25.
 	{"expired-fallthrough", "02:00:00:00:00:04", "10.1.2.6", 0x1005, "backend2"},
+	// The MAC override is written uppercase and dash-separated in
+	// overrides.json; normalisation must still route it to backend1.
+	{"mac-override-normalised", "02:00:00:00:00:aa", "172.30.0.6", 0x1006, "backend1"},
+	// giaddr 0.0.0.0 carries no relay information, so no subnet rule applies
+	// and the packet is load balanced.
+	{"unspecified-giaddr", "02:00:00:00:00:06", "0.0.0.0", 0x1007, "backend-lb"},
 }
 
 func main() {

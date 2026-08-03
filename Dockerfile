@@ -43,6 +43,9 @@ COPY --from=test /out/dhcplb /usr/local/bin/dhcplb
 
 # Default runtime config — override by mounting your own files over
 # /etc/dhcplb/, or by pointing -config/-overrides elsewhere via CMD.
+# NOTE: the bundled hosts-v4.txt / hosts-v6.txt are empty placeholders, so the
+# default CMD starts with no load-balancing backends. Mount real host lists
+# before expecting non-override traffic to be served.
 COPY config.json overrides.json hosts-v4.txt hosts-v6.txt /etc/dhcplb/
 
 RUN chown -R dhcplb:dhcplb /etc/dhcplb
