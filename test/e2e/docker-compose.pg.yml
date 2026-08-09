@@ -1,0 +1,144 @@
+name: dhcplb-e2e-pg
+
+# End-to-end routing test with subnet overrides, tiers and backend inventory all
+# served from PostgreSQL.
+#
+# The file-based stack (docker-compose.yml) still covers the escape-hatch path.
+# This one additionally proves that a change written to the database reaches a
+# running relay and takes effect, with no restart and no file edits.
+#
+# Topology (fixed IPs so seeded rows can reference them):
+#   pgrunner   172.28.0.20  drives packets, mutates the database, asserts routing
+#   dhcplb     172.28.0.10  relay under test, host_sourcer "pg:"
+#   postgres   172.28.0.15  seeded with schema + rows
+#   backend1   172.28.0.11  tier t1  (expired /26 target)
+#   backend2   172.28.0.12  tier t2  (10.1.2.0/25 target)
+#   backend3   172.28.0.13  tier t3  (10.0.0.0/8 target)
+#   backend-lb 172.28.0.14  stable pool (load-balanced default)
+
+x-backend: &backend
+  build:
+    context: ../..
+    dockerfile: test/e2e/Dockerfile
+    args:
+      PKG: backend
+  volumes:
+    - data:/data
+  restart: unless-stopped
+
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_PASSWORD: e2e
+      POSTGRES_DB: dhcplb
+    volumes:
+      # Initialisation scripts run in name order, so the schema lands first.
+      - ../../lib/pgstore/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+      - ./pg-seed.sql:/docker-entrypoint-initdb.d/02-seed.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d dhcplb"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+    networks:
+      dhcpnet:
+        ipv4_address: 172.28.0.15
+
+  backend1:
+    <<: *backend
+    environment:
+      BACKEND_NAME: backend1
+    networks:
+      dhcpnet:
+        ipv4_address: 172.28.0.11
+
+  backend2:
+    <<: *backend
+    environment:
+      BACKEND_NAME: backend2
+    networks:
+      dhcpnet:
+        ipv4_address: 172.28.0.12
+
+  backend3:
+    <<: *backend
+    environment:
+      BACKEND_NAME: backend3
+    networks:
+      dhcpnet:
+        ipv4_address: 172.28.0.13
+
+  backend-lb:
+    <<: *backend
+    environment:
+      BACKEND_NAME: backend-lb
+    networks:
+      dhcpnet:
+        ipv4_address: 172.28.0.14
+
+  dhcplb:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    command:
+      - "-config=/etc/dhcplb/config.json"
+      - "-overrides=/etc/dhcplb/overrides.json"
+      - "-version=4"
+      # Short timings so the test observes changes without long sleeps.
+      - "-pg-coalesce=500ms"
+      - "-pg-resync=2s"
+      - "-pg-snapshot=/tmp/dhcplb-overrides.json"
+      - "-metrics-addr=:9100"
+      - "-relay-id=e2e"
+    environment:
+      DHCPLB_PG_DSN: >-
+        postgres://postgres:e2e@172.28.0.15:5432/dhcplb?sslmode=disable
+    volumes:
+      - ./config-pg.json:/etc/dhcplb/config.json:ro
+      - ./overrides-pg.json:/etc/dhcplb/overrides.json:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      backend1:
+        condition: service_started
+      backend2:
+        condition: service_started
+      backend3:
+        condition: service_started
+      backend-lb:
+        condition: service_started
+    networks:
+      dhcpnet:
+        ipv4_address: 172.28.0.10
+
+  pgrunner:
+    build:
+      context: ../..
+      dockerfile: test/e2e/Dockerfile
+      args:
+        PKG: pgrunner
+    environment:
+      DHCPLB_ADDR: 172.28.0.10:67
+      DHCPLB_METRICS: http://172.28.0.10:9100/metrics
+      DHCPLB_PG_DSN: >-
+        postgres://postgres:e2e@172.28.0.15:5432/dhcplb?sslmode=disable
+    volumes:
+      - data:/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+      dhcplb:
+        condition: service_started
+    networks:
+      dhcpnet:
+        ipv4_address: 172.28.0.20
+
+volumes:
+  data:
+
+networks:
+  dhcpnet:
+    ipam:
+      config:
+        - subnet: 172.28.0.0/16

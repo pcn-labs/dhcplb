@@ -76,6 +76,11 @@ The configuration for `dhcplb` consists of 3 files:
 * host lists file: contains a list of dhcp servers, one per line, those are the servers `dhcplb` will try to balance on
 * overrides file: a file containing per mac overrides. See the [Getting Started](docs/getting-started.md) section.
 
+Subnet overrides, tiers and the backend inventory can also be served from
+PostgreSQL instead of files, so routing can be changed by an API platform with
+plain SQL and take effect on every relay within seconds. See
+[Dynamic overrides from PostgreSQL](docs/getting-started.md#dynamic-overrides-from-postgresql).
+
 # TODOs / future improvements
 
 `dhcplb` does not support relaying/responding broadcasted DHCPv4 DISCOVERY

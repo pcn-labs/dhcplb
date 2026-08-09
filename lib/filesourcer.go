@@ -30,6 +30,8 @@ type FileSourcer struct {
 	lock          sync.RWMutex
 	stableServers []*DHCPServer
 	rcServers     []*DHCPServer
+	closeOnce     sync.Once
+	closeErr      error
 }
 
 // NewFileSourcer returns a new FileSourcer, stablePath and rcPath are the paths
@@ -135,10 +137,27 @@ func addressForVersion(addrs []string, version int) net.IP {
 	return nil
 }
 
+// Close stops watching the host list files and releases the underlying
+// fsnotify watcher. A Config is rebuilt from scratch on every reload, which
+// creates a new FileSourcer each time, so the superseded one must be closed or
+// its watcher and goroutine leak for the lifetime of the process. Close is safe
+// to call more than once.
+func (fs *FileSourcer) Close() error {
+	fs.closeOnce.Do(func() {
+		fs.closeErr = fs.watcher.Close()
+	})
+	return fs.closeErr
+}
+
 func (fs *FileSourcer) watchFsnotifyEvents() {
 	for {
 		select {
-		case ev := <-fs.watcher.Events:
+		case ev, ok := <-fs.watcher.Events:
+			// A closed watcher closes both channels; returning here is what lets
+			// Close reclaim this goroutine instead of spinning on zero values.
+			if !ok {
+				return
+			}
 			if ev.Op&fsnotify.Write != 0 {
 				glog.Infof("Event: %s File changed, reloading host list", ev)
 				fs.lock.Lock()
@@ -155,7 +174,10 @@ func (fs *FileSourcer) watchFsnotifyEvents() {
 				}
 				fs.lock.Unlock()
 			}
-		case err := <-fs.watcher.Errors:
+		case err, ok := <-fs.watcher.Errors:
+			if !ok {
+				return
+			}
 			glog.Error("Error: ", err)
 		}
 	}

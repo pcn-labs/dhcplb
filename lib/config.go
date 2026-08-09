@@ -43,7 +43,7 @@ type Config struct {
 	HostSourcer          DHCPServerSourcer
 	RCRatio              uint32
 	Overrides            map[string]Override
-	SubnetOverrides      *lpm.Trie[SubnetOverride]
+	SubnetOverrides      SubnetOverrideSource
 	Extras               interface{}
 	CacheSize            int
 	CacheRate            int
@@ -58,6 +58,20 @@ type Override struct {
 	Host       string `json:"host"`
 	Tier       string `json:"tier"`
 	Expiration string `json:"expiration"`
+}
+
+// SubnetOverrideSource is the read side of the subnet override table, as used by
+// the request path. It exists so overrides can come from somewhere other than a
+// static file — an lpm.Trie built at load time satisfies it directly, while a
+// dynamically synced source can hand back a holder that swaps the underlying
+// trie atomically without the handler knowing.
+type SubnetOverrideSource interface {
+	// MatchAll visits every prefix containing ip, longest-prefix-first, and
+	// returns the first value accept approves. Rejecting a candidate lets the
+	// search continue to a less specific match.
+	MatchAll(ip net.IP, accept func(SubnetOverride) bool) (SubnetOverride, bool)
+	// Len reports how many rules are held.
+	Len() int
 }
 
 // SubnetOverride pairs a parsed CIDR network with its Override rule.

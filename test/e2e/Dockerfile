@@ -1,7 +1,7 @@
 # Builds one of the e2e helper binaries (backend or runner) from the repo root.
 # The build context must be the repo root so go.mod/go.sum resolve.
 #   docker build -f test/e2e/Dockerfile --build-arg PKG=backend .
-FROM golang:1.22-alpine AS build
+FROM golang:1.25-alpine AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download

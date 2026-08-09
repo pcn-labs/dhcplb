@@ -170,6 +170,240 @@ running relay keeps serving its previous configuration.
 }
 ```
 
+## Dynamic overrides from PostgreSQL
+
+The overrides described above are static: they come from a JSON file and change
+when someone edits it. `dhcplb` can instead source **subnet overrides, tiers and
+the backend server inventory from PostgreSQL**, so an API platform can add and
+remove routing with plain SQL and have it take effect on every relay within
+seconds. MAC overrides stay in the JSON file.
+
+Enable it by setting the DSN environment variable and pointing `host_sourcer` at
+`pg:`:
+
+```javascript
+{
+  "v4": {
+    "host_sourcer": "pg:",
+    ...
+  }
+}
+```
+
+```console
+$ export DHCPLB_PG_DSN='postgres://dhcplb@db.example.com:5432/infra?target_session_attrs=read-write'
+$ dhcplb -config=/etc/dhcplb/config.json \
+         -overrides=/etc/dhcplb/overrides.json \
+         -pg-snapshot=/var/lib/dhcplb/overrides-v4.json \
+         -metrics-addr=:9100 -version=4
+```
+
+The DSN comes from the environment rather than a flag or the JSON config so a
+password never appears in a process listing. If the variable is unset, dynamic
+overrides are disabled and `dhcplb` behaves exactly as it did before.
+
+### Flags
+
+| Flag | Default | Purpose |
+| --- | --- | --- |
+| `-pg-dsn-env` | `DHCPLB_PG_DSN` | Environment variable holding the DSN |
+| `-pg-snapshot` | *(required)* | Where last-known-good state is persisted |
+| `-pg-coalesce` | `5s` | Window over which changes are batched |
+| `-pg-resync` | `60s` | How often to check regardless of notifications |
+| `-pg-page-size` | `5000` | Maximum rows per query |
+| `-metrics-addr` | *(disabled)* | Address for the Prometheus endpoint |
+| `-relay-id` | hostname | Identity reported in metrics |
+| `-print-schema` | off | Print the schema SQL to stdout and exit; applies nothing |
+
+Under Patroni, use a multi-host DSN with `target_session_attrs=read-write` so
+primary discovery across a promotion is handled by the driver. A promotion costs
+one resync, not correctness.
+
+### Schema
+
+**dhcplb never creates the database or the schema, and performs no DDL at all.**
+The relay role holds `SELECT` only. Provisioning is an explicit operator step.
+
+The canonical DDL is the text file `lib/pgstore/schema.sql`, applicable directly:
+
+```console
+$ psql "$DHCPLB_PG_DSN" -f lib/pgstore/schema.sql
+```
+
+The same file is embedded in the binary, so a deployed relay can emit it without a
+repository checkout. `-print-schema` writes SQL to stdout and applies nothing:
+
+```console
+$ dhcplb -print-schema | psql "$DHCPLB_PG_DSN"
+```
+
+It is idempotent — re-applying is a no-op, and a first apply is silent.
+
+#### Schema versioning
+
+The file carries a `SCHEMA VERSION: N` marker, and applying it records that number
+in `dhcplb_schema_version`. The binary has a matching `pgstore.SchemaVersion`
+constant, and a unit test asserts the two agree so they cannot drift.
+
+At startup the relay reads the recorded version:
+
+- **equal** — proceed;
+- **database newer** — proceed, logging the difference. This is what makes the safe
+  upgrade order work: migrate the database first, then roll the relays;
+- **database older, or no schema at all** — **refuse to start**, naming the remedy.
+  Continuing would mean querying columns that may not exist, and with a snapshot
+  present the relay would otherwise serve quietly staler rules forever.
+
+Re-applying an older copy of the file never lowers the recorded version, so an
+out-of-date deployment artefact cannot downgrade a migrated database.
+
+Five tables hold the state, plus `dhcplb_schema_version`:
+
+- `dhcplb_server` — backend inventory. `pool` is `stable`, `rc`, or NULL. **NULL
+  means the server is reachable only through a tier**, not in the general
+  load-balancing rotation — which is how you express special-purpose backends.
+- `dhcplb_tier` — named groups a subnet override can target.
+- `dhcplb_tier_member` — which server is in which tier. Adding a subnet to a tier
+  and removing it are one row each.
+- `dhcplb_subnet_override` — the rules: a `prefix` plus a `host` or a `tier_id`.
+
+The database enforces at write time everything the JSON loader used to validate at
+load time, so a bad write fails synchronously instead of the relay rejecting a
+whole config later:
+
+- the native `cidr` type rejects host bits, so `10.1.2.99/24` cannot masquerade as
+  a different subnet from `10.1.2.0/24`;
+- a subnet cannot be declared twice;
+- a v4 subnet cannot target a v6 tier, and a v4 tier cannot contain a v6 server;
+- a tier cannot contain a server that is not in the inventory;
+- every rule must specify a `host` or a `tier_id`, and a `host` must match the
+  prefix's address family.
+
+### Deletion is always soft
+
+Removing anything means setting `deleted_at`. A hard `DELETE` of a live row is
+blocked by trigger, because it would remove the row without leaving a tombstone —
+and a relay that is catching up learns about removals *from* tombstones. Without
+one it would carry on serving a rule that no longer exists, silently.
+
+Purging an existing tombstone is allowed. That is how retention works, and it is
+the one operation that needs care — see below.
+
+### How changes reach the relay
+
+Each write transaction is stamped with a version, and the relay asks for rows
+newer than the last version it applied. `LISTEN`/`NOTIFY` is only a latency hint:
+notifications reach whichever sessions happen to be listening and are lost during
+a failover, so correctness comes from the cursor query against durable rows plus a
+periodic backstop. A dropped notification therefore costs latency, not accuracy.
+
+Additions and edits are self-correcting, because the row is still there with a
+higher version. **Deletions are the only lossy case, and only once their tombstone
+has been purged.** If the relay's cursor is at or below the purge watermark it
+cannot know what was removed, so it re-reads everything instead of trusting the
+cursor.
+
+### The purge contract
+
+Purging tombstones is done by platform services, not by `dhcplb`. The rule is:
+
+> Never purge a tombstone whose version is above the **lowest applied version
+> across the whole fleet**, then record that same value in
+> `dhcplb_config_version.purged_below_version`.
+
+The column is **inclusive**: it means *the highest version whose tombstones may
+have been purged*. A relay re-reads everything when its cursor is **strictly
+below** it, so setting it to the fleet minimum means no caught-up relay ever
+re-reads — which is the point of computing that minimum.
+
+Getting it wrong is asymmetric. Too **high** and every relay re-reads the whole
+table on every tick, which is the load the delta cursor exists to avoid. Too
+**low** and the safety net stops firing, letting a relay keep serving a rule that
+was deleted while it was offline.
+
+Each relay publishes `dhcplb_overrides_applied_version`, labelled with `relay_id`
+and `family`. That gauge reports the version **actually in the live routing
+table**, never the last version fetched — so a relay that fetched a change but
+failed to apply it does not claim to have it.
+
+**A relay that is switched off publishes nothing at all.** Absence must block
+purging rather than be ignored; otherwise tombstones a stopped relay still needs
+get binned and it comes back silently stale. Purging past a relay's cursor is not
+catastrophic — the relay detects it and re-reads everything — but it is wasted
+work and it depends on that safety net being correct, so the watermark is worth
+maintaining properly.
+
+### Metrics
+
+| Series | Meaning |
+| --- | --- |
+| `dhcplb_overrides_applied_version` | Version in the live routing table |
+| `dhcplb_overrides_last_sync_unixtime` | When the last sync succeeded |
+| `dhcplb_overrides_last_sync_was_reset` | 1 if it was a full re-read |
+| `dhcplb_overrides_serving_from_snapshot` | 1 while serving on-disk state |
+| `dhcplb_overrides_rules` | Rules being served |
+| `dhcplb_overrides_tiers` | Tiers with at least one live member |
+| `dhcplb_overrides_servers` | Usable backend servers |
+| `dhcplb_overrides_consecutive_sync_failures` | Consecutive failures |
+| `dhcplb_overrides_rules_rejected` | Rules dropped at load in the last sync |
+| `dhcplb_overrides_sync_failures_total` | Total failed sync attempts |
+| `dhcplb_overrides_full_reads_total` | Total full table re-reads |
+| `dhcplb_overrides_delta_syncs_total` | Total deltas that applied rows |
+| `dhcplb_overrides_query_duration_seconds` | Database read latency, by `kind` |
+
+`query_duration_seconds` is a histogram labelled `kind="version"`, `"delta"` or
+`"full"`. A full read's observation covers every page of the paged query, not one
+round trip. Only successful reads are recorded — a failed query is usually a
+timeout, whose duration says more about the deadline than the database.
+
+The standard Go runtime and process collectors are exposed on the same endpoint,
+so `go_*` and `process_*` are available alongside these.
+
+The pair worth watching together is the full-read rate against the delta rate:
+
+```promql
+rate(dhcplb_overrides_full_reads_total[15m])
+histogram_quantile(0.99,
+  sum by (le, kind) (rate(dhcplb_overrides_query_duration_seconds_bucket[5m])))
+```
+
+In steady state the full-read counter should be flat. A rising rate means cursors
+are being invalidated — usually a purge watermark set too high, which is the
+expensive-but-safe failure described above.
+
+Alert on staleness. The failure this design most needs to make visible is quietly
+serving out-of-date rules, which is otherwise indistinguishable from healthy.
+
+### Behaviour when the database is unavailable
+
+| Situation | Behaviour |
+| --- | --- |
+| Database unreachable while running | Keeps serving the rules it has, retrying with backoff |
+| Restart while the database is down | Loads the on-disk snapshot and serves it |
+| No usable snapshot *and* no database | **Refuses to start**, with the reason logged |
+| Patroni promotion | Reconnects and catches up by delta; latency only |
+| Cursor strictly below the purge watermark | Re-reads everything |
+| A tier with no live members | Its rules are not served; traffic falls through to load balancing |
+
+The snapshot holds the backend inventory as well as the rules, so a relay
+restarting during an outage has somewhere to route to. Refusing to start with
+neither is deliberate: coming up with no rules and no backends looks healthy while
+dropping everything.
+
+### Grants
+
+The relay needs `SELECT` only — it never writes. The API role needs
+`INSERT`/`UPDATE`/`SELECT` but not `DELETE`. The retention job additionally needs
+`DELETE` and `UPDATE` on `dhcplb_config_version`.
+
+```sql
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO dhcplb_relay;
+GRANT SELECT, INSERT, UPDATE ON
+  dhcplb_server, dhcplb_tier, dhcplb_tier_member, dhcplb_subnet_override
+  TO dhcplb_api;
+GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO dhcplb_api;
+```
+
 ## Throttling
 
 `dhcplb` keeps track of the request rate per second for each backend DHCP

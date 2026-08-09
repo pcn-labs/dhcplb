@@ -51,7 +51,14 @@ func New[V any](width uint8) (*Trie[V], error) {
 var ErrDuplicatePrefix = errors.New("duplicate prefix")
 
 // Len returns the number of prefixes held.
-func (t *Trie[V]) Len() int { return t.n }
+// A nil trie is empty rather than a panic: a *Trie stored in an interface is a
+// non-nil interface value, so a nil-check by the caller cannot catch it.
+func (t *Trie[V]) Len() int {
+	if t == nil {
+		return 0
+	}
+	return t.n
+}
 
 // normalize renders ip as a left-aligned key of the trie's width.
 func (t *Trie[V]) normalize(ip net.IP) ([16]byte, bool) {
@@ -151,6 +158,9 @@ func (t *Trie[V]) insert(key [16]byte, plen uint8, value V) error {
 // no heap allocation.
 func (t *Trie[V]) MatchAll(ip net.IP, accept func(V) bool) (V, bool) {
 	var zero V
+	if t == nil {
+		return zero, false
+	}
 	key, ok := t.normalize(ip)
 	if !ok {
 		return zero, false

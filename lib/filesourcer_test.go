@@ -16,6 +16,62 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// writeHosts creates a host list file and returns its path.
+func writeHosts(t *testing.T, dir, name, content string) string {
+	t.Helper()
+	p := filepath.Join(dir, name)
+	require.NoError(t, os.WriteFile(p, []byte(content), 0o600))
+	return p
+}
+
+func TestFileSourcerCloseStopsWatcher(t *testing.T) {
+	dir := t.TempDir()
+	stable := writeHosts(t, dir, "hosts.txt", "10.0.0.1\n10.0.0.2:6767\n")
+
+	fs, err := NewFileSourcer(stable, "", 4)
+	require.NoError(t, err)
+
+	servers, err := fs.GetStableServers()
+	require.NoError(t, err)
+	require.Len(t, servers, 2)
+	require.Equal(t, 67, servers[0].Port, "bare host should take the v4 default port")
+	require.Equal(t, 6767, servers[1].Port, "explicit port should be honoured")
+
+	require.NoError(t, fs.Close())
+	// Close must be idempotent: superseded configs may be closed more than once
+	// and a double close must not panic on an already-closed watcher.
+	require.NoError(t, fs.Close())
+}
+
+func TestFileSourcerCloseWithRCPath(t *testing.T) {
+	dir := t.TempDir()
+	stable := writeHosts(t, dir, "stable.txt", "10.0.0.1\n")
+	rc := writeHosts(t, dir, "rc.txt", "10.0.0.9\n")
+
+	fs, err := NewFileSourcer(stable, rc, 4)
+	require.NoError(t, err)
+
+	rcServers, err := fs.GetRCServers()
+	require.NoError(t, err)
+	require.Len(t, rcServers, 1)
+
+	require.NoError(t, fs.Close())
+}
+
+func TestFileSourcerV6DefaultPort(t *testing.T) {
+	dir := t.TempDir()
+	stable := writeHosts(t, dir, "hosts6.txt", "2001:db8::1\n")
+
+	fs, err := NewFileSourcer(stable, "", 6)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, fs.Close()) })
+
+	servers, err := fs.GetStableServers()
+	require.NoError(t, err)
+	require.Len(t, servers, 1)
+	require.Equal(t, 547, servers[0].Port, "bare host should take the v6 default port")
+}
+
 func TestAddressForVersion(t *testing.T) {
 	tests := []struct {
 		name    string

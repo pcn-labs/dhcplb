@@ -60,3 +60,25 @@ Both are small Go programs built from the repo root via `Dockerfile`.
 The DHCPv4 selection logic itself (including v6 and tier resolution) is covered
 by the fast Go unit tests in `../../lib/{config,handler}_test.go`, which also
 run as a gate inside the main image build.
+
+## PostgreSQL-backed stack
+
+`run-pg.sh` runs a second stack (`docker-compose.pg.yml`) in which subnet
+overrides, tiers and the backend inventory all come from PostgreSQL rather than
+files. The original `run.sh` stack is kept because the file-based sourcer remains
+a supported escape hatch and needs to keep working.
+
+The seeded routing in `pg-seed.sql` mirrors what the file-based test asserts, so
+the two are comparable. `pgrunner` then goes further: it retargets a subnet to a
+different tier, adds a rule and deletes another **while the relay is running**,
+and asserts traffic follows each change with no restart.
+
+Rather than sleeping for the batching window, it waits on the relay's
+`dhcplb_overrides_applied_version` metric to reach the database's current change
+version before sending packets. That makes the test immune to timing races and
+exercises the same contract platform services use to decide when tombstones are
+safe to purge.
+
+```console
+$ ./run-pg.sh
+```
