@@ -52,6 +52,27 @@ func FuzzTrieAgainstOracle(f *testing.F) {
 		q := data[(n-1)*rec:]
 		ip := net.IPv4(q[0], q[1], q[2], q[3]).To4()
 
+		// Exact lookup must agree with a linear scan for every inserted prefix
+		// and for the query address taken at every prefix length.
+		for _, e := range entries {
+			wantV, wantOK := oracleExact(entries, e.network)
+			gotV, gotOK := tr.Lookup(e.network, func(int) bool { return true })
+			if gotOK != wantOK || (wantOK && gotV != wantV) {
+				t.Fatalf("Lookup %s: got (%v,%v), want (%v,%v)\n  entries: %s",
+					e.network, gotV, gotOK, wantV, wantOK, fmtEntries(entries))
+			}
+		}
+		for p := 0; p <= 32; p++ {
+			m := net.CIDRMask(p, 32)
+			nw := &net.IPNet{IP: ip.Mask(m), Mask: m}
+			wantV, wantOK := oracleExact(entries, nw)
+			gotV, gotOK := tr.Lookup(nw, func(int) bool { return true })
+			if gotOK != wantOK || (wantOK && gotV != wantV) {
+				t.Fatalf("Lookup %s: got (%v,%v), want (%v,%v)\n  entries: %s",
+					nw, gotV, gotOK, wantV, wantOK, fmtEntries(entries))
+			}
+		}
+
 		want := oracleOrder(entries, ip)
 		got := trieOrder(tr, ip)
 		if len(want) == 0 && len(got) == 0 {

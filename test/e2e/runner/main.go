@@ -24,6 +24,10 @@ type testCase struct {
 	giaddr      string
 	xid         uint32
 	wantBackend string
+	// subnet and mask are the RFC 3011 option 118 address and the option 1 mask.
+	// Both empty means the packet carries neither option.
+	subnet string
+	mask   string
 }
 
 type record struct {
@@ -38,26 +42,44 @@ type record struct {
 //
 //	backend1   172.28.0.11   (MAC override target; also expired /26 target)
 //	backend2   172.28.0.12   (subnet 10.1.2.0/25 target)
-//	backend3   172.28.0.13   (subnet 10.0.0.0/8 target)
+//	backend3   172.28.0.13   (subnet 10.0.0.0/8 and exact 10.77.0.0/24 target)
 //	backend-lb 172.28.0.14   (load-balanced default via hosts-v4.txt)
 var cases = []testCase{
 	// MAC override wins regardless of giaddr (giaddr here matches no subnet).
-	{"mac-override", "02:00:00:00:00:aa", "172.30.0.5", 0x1001, "backend1"},
+	{"mac-override", "02:00:00:00:00:aa", "172.30.0.5", 0x1001, "backend1", "", ""},
 	// Longest-prefix subnet: 10.1.2.5 is in /25 (beats /8).
-	{"subnet-/25", "02:00:00:00:00:01", "10.1.2.5", 0x1002, "backend2"},
+	{"subnet-/25", "02:00:00:00:00:01", "10.1.2.5", 0x1002, "backend2", "", ""},
 	// Only the /8 matches 10.9.9.9.
-	{"subnet-/8", "02:00:00:00:00:02", "10.9.9.9", 0x1003, "backend3"},
+	{"subnet-/8", "02:00:00:00:00:02", "10.9.9.9", 0x1003, "backend3", "", ""},
 	// No override matches -> load-balanced default backend.
-	{"lb-default", "02:00:00:00:00:03", "172.31.0.9", 0x1004, "backend-lb"},
+	{"lb-default", "02:00:00:00:00:03", "172.31.0.9", 0x1004, "backend-lb", "", ""},
 	// 10.1.2.6 is in the expired /26 (-> backend1) and the live /25 (-> backend2).
 	// The expired, more-specific rule must fall through to the /25.
-	{"expired-fallthrough", "02:00:00:00:00:04", "10.1.2.6", 0x1005, "backend2"},
+	{"expired-fallthrough", "02:00:00:00:00:04", "10.1.2.6", 0x1005, "backend2", "", ""},
 	// The MAC override is written uppercase and dash-separated in
 	// overrides.json; normalisation must still route it to backend1.
-	{"mac-override-normalised", "02:00:00:00:00:aa", "172.30.0.6", 0x1006, "backend1"},
+	{"mac-override-normalised", "02:00:00:00:00:aa", "172.30.0.6", 0x1006, "backend1", "", ""},
 	// giaddr 0.0.0.0 carries no relay information, so no subnet rule applies
 	// and the packet is load balanced.
-	{"unspecified-giaddr", "02:00:00:00:00:06", "0.0.0.0", 0x1007, "backend-lb"},
+	{"unspecified-giaddr", "02:00:00:00:00:06", "0.0.0.0", 0x1007, "backend-lb", "", ""},
+
+	// Option 118 names 10.77.0.0/24, which has an exact rule -> backend3. The
+	// giaddr is in no subnet at all, so only the option can have routed it.
+	{"opt118-exact", "02:00:00:00:00:07", "172.30.0.7", 0x1008, "backend3", "10.77.0.0", "255.255.255.0"},
+	// Option 118 names 10.77.0.0/23, which has no exact rule, so it falls through
+	// to giaddr in the /25 -> backend2. Had the lookup been longest-prefix rather
+	// than exact it would have found the /8 and gone to backend3.
+	{"opt118-no-exact-rule", "02:00:00:00:00:08", "10.1.2.5", 0x1009, "backend2", "10.77.0.0", "255.255.254.0"},
+	// Option 118 without giaddr is untrusted and ignored; nothing else matches,
+	// so the packet is load balanced.
+	{"opt118-unrelayed", "02:00:00:00:00:09", "0.0.0.0", 0x100a, "backend-lb", "10.77.0.0", "255.255.255.0"},
+	// Option 118 with no mask names a host, not a subnet: ignored, and giaddr in
+	// the /25 decides.
+	{"opt118-no-mask", "02:00:00:00:00:0a", "10.1.2.5", 0x100b, "backend2", "10.77.0.0", ""},
+	// The exact CIDR rule beats the giaddr rule that would otherwise have won:
+	// giaddr 10.1.2.5 is in the /25 -> backend2, but option 118 names the /24
+	// with an exact rule -> backend3.
+	{"opt118-beats-giaddr", "02:00:00:00:00:0b", "10.1.2.5", 0x100c, "backend3", "10.77.0.0", "255.255.255.0"},
 }
 
 func main() {
@@ -137,6 +159,20 @@ func buildDiscover(c testCase) (*dhcpv4.DHCPv4, error) {
 		return nil, fmt.Errorf("invalid giaddr %q", c.giaddr)
 	}
 	d.GatewayIPAddr = giaddr.To4()
+	if c.subnet != "" {
+		ip := net.ParseIP(c.subnet)
+		if ip == nil || ip.To4() == nil {
+			return nil, fmt.Errorf("invalid option 118 subnet %q", c.subnet)
+		}
+		d.Options.Update(dhcpv4.OptGeneric(dhcpv4.OptionSubnetSelection, ip.To4()))
+	}
+	if c.mask != "" {
+		m := net.ParseIP(c.mask)
+		if m == nil || m.To4() == nil {
+			return nil, fmt.Errorf("invalid option 1 mask %q", c.mask)
+		}
+		d.Options.Update(dhcpv4.OptGeneric(dhcpv4.OptionSubnetMask, m.To4()))
+	}
 	return d, nil
 }
 

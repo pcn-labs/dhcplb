@@ -74,17 +74,39 @@ func selectDestinationServer(config *Config, message *DHCPMessage) (*DHCPServer,
 		glog.Errorf("Error handling MAC override, drop due to: %s", err)
 		return nil, err
 	}
-	// Subnet override — checked only when no MAC override matched.
-	if server == nil {
-		server, err = handleSubnetOverride(config, message)
-		if err != nil {
-			glog.Errorf("Error handling subnet override, drop due to: %s", err)
-			return nil, err
-		}
+	if server != nil {
+		config.Selection.observeStage(stageMAC)
+		return server, nil
+	}
+	// The subnet the relay named in option 118, matched exactly.
+	server, err = handleCIDROverride(config, message)
+	if err != nil {
+		glog.Errorf("Error handling CIDR override, drop due to: %s", err)
+		return nil, err
+	}
+	if server != nil {
+		config.Selection.observeStage(stageCIDR)
+		return server, nil
+	}
+	// A CIDR was announced and trusted but matched no live rule. Routing carries
+	// on via giaddr, which is why this needs saying out loud.
+	if message.SubnetCIDR != nil {
+		config.Selection.observeIgnored(cidrNoExactRule)
+	}
+	// Subnet override on the relay address — checked when nothing above matched.
+	server, err = handleSubnetOverride(config, message)
+	if err != nil {
+		glog.Errorf("Error handling subnet override, drop due to: %s", err)
+		return nil, err
+	}
+	if server != nil {
+		config.Selection.observeStage(stageGiaddr)
+		return server, nil
 	}
 	// Fall back to normal load-balanced selection.
-	if server == nil {
-		server, err = config.Algorithm.SelectRatioBasedDhcpServer(message)
+	server, err = config.Algorithm.SelectRatioBasedDhcpServer(message)
+	if err == nil && server != nil {
+		config.Selection.observeStage(stageBalance)
 	}
 	return server, err
 }
@@ -151,6 +173,28 @@ func handleSubnetOverride(config *Config, message *DHCPMessage) (*DHCPServer, er
 		return nil, nil
 	}
 	glog.Infof("Found subnet override for %s matching gateway %s", so.Network, message.GatewayIP)
+	return serverForOverride(config, so.Override, message)
+}
+
+// handleCIDROverride routes on the subnet a relay named in RFC 3011 option 118.
+//
+// The lookup is exact: the table must hold that precise prefix. A covering rule
+// does not satisfy it, because the relay stated which subnet the client is on
+// and a broader rule is a different statement; a more specific rule does not
+// either, because it covers only part of that subnet. Anything short of an exact
+// live rule falls through to the giaddr stage.
+func handleCIDROverride(config *Config, message *DHCPMessage) (*DHCPServer, error) {
+	if message.SubnetCIDR == nil || config.SubnetOverrides == nil ||
+		config.SubnetOverrides.Len() == 0 {
+		return nil, nil
+	}
+	so, ok := config.SubnetOverrides.Lookup(message.SubnetCIDR, func(c SubnetOverride) bool {
+		return overrideActive(c.Override, "CIDR", c.Network)
+	})
+	if !ok {
+		return nil, nil
+	}
+	glog.Infof("Found exact CIDR override for subnet %s", message.SubnetCIDR)
 	return serverForOverride(config, so.Override, message)
 }
 
@@ -226,6 +270,9 @@ func (s *Server) handleRawPacketV4(ctx context.Context, buffer []byte, peer *net
 	message.ClientID = packet.ClientHWAddr
 	message.Mac = packet.ClientHWAddr
 	message.GatewayIP = packet.GatewayIPAddr
+	var cidrWhy cidrReason
+	message.SubnetCIDR, cidrWhy = subnetSelectionCIDR(packet, message.GatewayIP)
+	s.config.Selection.observeIgnored(cidrWhy)
 	if vd, err := ztpv4.ParseVendorData(packet); err != nil {
 		glog.V(2).Infof("error parsing vendor data: %s", err)
 	} else {

@@ -44,6 +44,20 @@ func oracleOrder(entries []entry, ip net.IP) []int {
 	return out
 }
 
+// oracleExact is the obviously-correct reference for Lookup. Insert rejects
+// duplicates, so at most one entry can have a given prefix: a linear scan for an
+// equal network is the whole answer.
+func oracleExact(entries []entry, network *net.IPNet) (int, bool) {
+	want, _ := network.Mask.Size()
+	for _, e := range entries {
+		got, _ := e.network.Mask.Size()
+		if got == want && e.network.IP.Equal(network.IP) {
+			return e.value, true
+		}
+	}
+	return 0, false
+}
+
 func fmtEntries(entries []entry) string {
 	s := ""
 	for _, e := range entries {
@@ -138,6 +152,35 @@ func TestPropertyMatchesOracle(t *testing.T) {
 					}
 					if _, ok := tr.MatchAll(ip, func(int) bool { return false }); ok {
 						t.Fatalf("ip=%s: reject-all still reported a match", ip)
+					}
+				}
+
+				// Lookup against the same entry set. Query every inserted prefix
+				// (each must hit) plus every prefix at one bit shorter and one bit
+				// longer, where an off-by-one in the descent would show up.
+				var exact []*net.IPNet
+				for _, e := range entries {
+					exact = append(exact, e.network)
+					ones, _ := e.network.Mask.Size()
+					for _, d := range []int{-1, 1} {
+						p := ones + d
+						if p < 0 || p > int(width) {
+							continue
+						}
+						m := net.CIDRMask(p, int(width))
+						exact = append(exact, &net.IPNet{IP: e.network.IP.Mask(m), Mask: m})
+					}
+				}
+				for _, nw := range exact {
+					wantV, wantOK := oracleExact(entries, nw)
+					gotV, gotOK := tr.Lookup(nw, func(int) bool { return true })
+					if gotOK != wantOK || (wantOK && gotV != wantV) {
+						t.Fatalf("Lookup %s: got (%v,%v), want (%v,%v)\n  entries: %s",
+							nw, gotV, gotOK, wantV, wantOK, fmtEntries(entries))
+					}
+					// Rejecting must turn any hit into a miss.
+					if _, ok := tr.Lookup(nw, func(int) bool { return false }); ok {
+						t.Fatalf("Lookup %s: reject-all still reported a match", nw)
 					}
 				}
 			})

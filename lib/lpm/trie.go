@@ -191,6 +191,53 @@ func (t *Trie[V]) MatchAll(ip net.IP, accept func(V) bool) (V, bool) {
 	return zero, false
 }
 
+// Lookup returns the value stored at exactly network. Unlike MatchAll it
+// considers no other prefix: a shorter rule containing network is not a match,
+// and neither is a longer one inside it.
+//
+// accept carries the same meaning as in MatchAll — an expired rule, say, can be
+// rejected. Because an exact lookup has nothing less specific to fall back to,
+// rejecting the candidate makes the lookup a miss rather than continuing a walk.
+//
+// Host bits beyond the mask are ignored, matching Insert, so 10.0.0.5/24 and
+// 10.0.0.0/24 are the same query. Lookup performs no heap allocation.
+func (t *Trie[V]) Lookup(network *net.IPNet, accept func(V) bool) (V, bool) {
+	var zero V
+	if t == nil || network == nil {
+		return zero, false
+	}
+	ones, total := network.Mask.Size()
+	// Size reports (0, 0) for a mask that is not a run of ones, which is not a
+	// prefix; a width mismatch means the wrong address family.
+	if total == 0 || uint8(total) != t.width {
+		return zero, false
+	}
+	key, ok := t.normalize(network.IP)
+	if !ok {
+		return zero, false
+	}
+	plen := uint8(ones)
+	maskKey(&key, plen)
+
+	for n := t.root; n != nil; {
+		// Past the target length, or diverging inside this node's prefix: path
+		// compression means the exact node simply does not exist.
+		if n.plen > plen || commonPrefixLen(&n.key, &key, n.plen) != n.plen {
+			return zero, false
+		}
+		if n.plen == plen {
+			// A pure branch node left by a split holds no rule.
+			if !n.set || !accept(n.value) {
+				return zero, false
+			}
+			return n.value, true
+		}
+		// n.plen < plen <= width, so bitAt is always in range.
+		n = n.child[bitAt(&key, n.plen)]
+	}
+	return zero, false
+}
+
 // maskKey zeroes every bit at or beyond position plen.
 func maskKey(key *[16]byte, plen uint8) {
 	i := int(plen / 8)

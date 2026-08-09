@@ -400,3 +400,151 @@ func TestSelectV6UnspecifiedFallsThroughToLB(t *testing.T) {
 	server, err := selectDestinationServer(cfg, msg)
 	assertServer(t, server, err, "2001:db8::99")
 }
+
+// An exact rule for the announced CIDR beats a giaddr rule that would otherwise
+// have matched. This is the whole feature.
+func TestSelectCIDRBeatsGiaddr(t *testing.T) {
+	cfg := &Config{
+		Version:   4,
+		Algorithm: &fakeAlgo{lbServer: NewDHCPServer("lb", net.ParseIP("10.0.0.99"), 67)},
+		SubnetOverrides: subnetTrie(t, 4,
+			SubnetOverride{Network: cidr(t, "10.0.0.0/24"), Override: Override{Host: "10.0.0.24"}},
+			SubnetOverride{Network: cidr(t, "10.0.0.0/8"), Override: Override{Host: "10.0.0.8"}},
+		),
+	}
+	// giaddr is deliberately outside the /24 and inside the /8, so the giaddr
+	// stage would route to 10.0.0.8. Only the CIDR stage can produce 10.0.0.24.
+	msg := &DHCPMessage{
+		Mac:        mustMAC(t, "aa:bb:cc:dd:ee:ff"),
+		GatewayIP:  net.ParseIP("10.9.9.9"),
+		SubnetCIDR: cidr(t, "10.0.0.0/24"),
+	}
+	server, err := selectDestinationServer(cfg, msg)
+	assertServer(t, server, err, "10.0.0.24")
+}
+
+// Exactness: a covering rule does not satisfy the CIDR stage, so the packet
+// falls through and giaddr decides — which is today's behaviour.
+func TestSelectCIDRNoExactRuleFallsThroughToGiaddr(t *testing.T) {
+	cfg := &Config{
+		Version:   4,
+		Algorithm: &fakeAlgo{lbServer: NewDHCPServer("lb", net.ParseIP("10.0.0.99"), 67)},
+		SubnetOverrides: subnetTrie(t, 4,
+			SubnetOverride{Network: cidr(t, "10.0.0.0/8"), Override: Override{Host: "10.0.0.8"}},
+		),
+	}
+	msg := &DHCPMessage{
+		Mac:        mustMAC(t, "aa:bb:cc:dd:ee:ff"),
+		GatewayIP:  net.ParseIP("10.0.0.1"),
+		SubnetCIDR: cidr(t, "10.0.0.0/24"),
+	}
+	server, err := selectDestinationServer(cfg, msg)
+	assertServer(t, server, err, "10.0.0.8")
+}
+
+// A rule more specific than the announced subnet is not a match either.
+func TestSelectCIDRIgnoresMoreSpecificRule(t *testing.T) {
+	cfg := &Config{
+		Version:   4,
+		Algorithm: &fakeAlgo{lbServer: NewDHCPServer("lb", net.ParseIP("10.0.0.99"), 67)},
+		SubnetOverrides: subnetTrie(t, 4,
+			SubnetOverride{Network: cidr(t, "10.0.0.0/25"), Override: Override{Host: "10.0.0.25"}},
+		),
+	}
+	msg := &DHCPMessage{
+		Mac:        mustMAC(t, "aa:bb:cc:dd:ee:ff"),
+		GatewayIP:  net.ParseIP("172.30.0.1"),
+		SubnetCIDR: cidr(t, "10.0.0.0/24"),
+	}
+	server, err := selectDestinationServer(cfg, msg)
+	assertServer(t, server, err, "10.0.0.99")
+}
+
+// An exact lookup has nothing less specific to fall back to, so an expired rule
+// ends the stage and the packet continues to giaddr.
+func TestSelectCIDRExpiredFallsThroughToGiaddr(t *testing.T) {
+	cfg := &Config{
+		Version:   4,
+		Algorithm: &fakeAlgo{lbServer: NewDHCPServer("lb", net.ParseIP("10.0.0.99"), 67)},
+		SubnetOverrides: subnetTrie(t, 4,
+			SubnetOverride{Network: cidr(t, "10.0.0.0/24"), Override: Override{Host: "10.0.0.24", Expiration: pastExpiration}},
+			SubnetOverride{Network: cidr(t, "10.0.0.0/8"), Override: Override{Host: "10.0.0.8", Expiration: futureExpiration}},
+		),
+	}
+	// giaddr sits only in the /8. If the CIDR stage wrongly honoured the expired
+	// /24 rule the result would be 10.0.0.24, so this discriminates.
+	msg := &DHCPMessage{
+		Mac:        mustMAC(t, "aa:bb:cc:dd:ee:ff"),
+		GatewayIP:  net.ParseIP("10.9.9.9"),
+		SubnetCIDR: cidr(t, "10.0.0.0/24"),
+	}
+	server, err := selectDestinationServer(cfg, msg)
+	assertServer(t, server, err, "10.0.0.8")
+}
+
+func TestSelectMacBeatsCIDR(t *testing.T) {
+	mac := mustMAC(t, "12:34:56:78:90:ab")
+	cfg := &Config{
+		Version:   4,
+		Algorithm: &fakeAlgo{lbServer: NewDHCPServer("lb", net.ParseIP("10.0.0.99"), 67)},
+		Overrides: map[string]Override{mac.String(): {Host: "10.0.0.11"}},
+		SubnetOverrides: subnetTrie(t, 4,
+			SubnetOverride{Network: cidr(t, "10.0.0.0/24"), Override: Override{Host: "10.0.0.24"}},
+		),
+	}
+	msg := &DHCPMessage{Mac: mac, GatewayIP: net.ParseIP("10.0.0.1"), SubnetCIDR: cidr(t, "10.0.0.0/24")}
+	server, err := selectDestinationServer(cfg, msg)
+	assertServer(t, server, err, "10.0.0.11")
+}
+
+// A nil SubnetCIDR — every v6 packet, and every v4 packet without a usable
+// option 118 — must leave selection exactly as it was.
+func TestSelectNilCIDRIsInert(t *testing.T) {
+	cfg := &Config{
+		Version:   4,
+		Algorithm: &fakeAlgo{lbServer: NewDHCPServer("lb", net.ParseIP("10.0.0.99"), 67)},
+		SubnetOverrides: subnetTrie(t, 4,
+			SubnetOverride{Network: cidr(t, "10.0.0.0/24"), Override: Override{Host: "10.0.0.24"}},
+			SubnetOverride{Network: cidr(t, "10.0.0.0/8"), Override: Override{Host: "10.0.0.8"}},
+		),
+	}
+	msg := &DHCPMessage{Mac: mustMAC(t, "aa:bb:cc:dd:ee:ff"), GatewayIP: net.ParseIP("10.9.9.9")}
+	server, err := selectDestinationServer(cfg, msg)
+	assertServer(t, server, err, "10.0.0.8")
+}
+
+// A tier target resolves through the sourcer, the same way the giaddr stage does.
+func TestSelectCIDRTierUsesSourcer(t *testing.T) {
+	tierServer := NewDHCPServer("tier-a", net.ParseIP("10.0.0.77"), 67)
+	cfg := &Config{
+		Version:     4,
+		Algorithm:   &fakeAlgo{lbServer: NewDHCPServer("lb", net.ParseIP("10.0.0.99"), 67)},
+		HostSourcer: &fakeSourcer{tiers: map[string][]*DHCPServer{"tierA": {tierServer}}},
+		SubnetOverrides: subnetTrie(t, 4,
+			SubnetOverride{Network: cidr(t, "10.0.0.0/24"), Override: Override{Tier: "tierA"}},
+		),
+	}
+	// giaddr matches no rule at all, so tierA can only have come from the CIDR.
+	msg := &DHCPMessage{
+		Mac:        mustMAC(t, "aa:bb:cc:dd:ee:ff"),
+		GatewayIP:  net.ParseIP("172.30.0.1"),
+		SubnetCIDR: cidr(t, "10.0.0.0/24"),
+	}
+	server, err := selectDestinationServer(cfg, msg)
+	assertServer(t, server, err, "10.0.0.77")
+}
+
+// A Config with no override source at all must not panic on the new stage.
+func TestSelectCIDRWithNoOverrideSource(t *testing.T) {
+	cfg := &Config{
+		Version:   4,
+		Algorithm: &fakeAlgo{lbServer: NewDHCPServer("lb", net.ParseIP("10.0.0.99"), 67)},
+	}
+	msg := &DHCPMessage{
+		Mac:        mustMAC(t, "aa:bb:cc:dd:ee:ff"),
+		GatewayIP:  net.ParseIP("10.0.0.1"),
+		SubnetCIDR: cidr(t, "10.0.0.0/24"),
+	}
+	server, err := selectDestinationServer(cfg, msg)
+	assertServer(t, server, err, "10.0.0.99")
+}

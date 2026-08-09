@@ -23,6 +23,10 @@ type DHCPMessage struct {
 	Mac       net.HardwareAddr
 	Serial    string
 	GatewayIP net.IP // giaddr for v4 (relay agent IP), peer IP for v6
+	// SubnetCIDR is the subnet the relay named in RFC 3011 option 118 together
+	// with the option 1 mask. It is set only for relayed DHCPv4 packets and is
+	// nil everywhere else, including the whole v6 path.
+	SubnetCIDR *net.IPNet
 }
 
 // DHCPBalancingAlgorithm defines an interface for load balancing algorithms.

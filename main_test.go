@@ -77,7 +77,7 @@ func TestResolvedRelayIDFallsBackToHostname(t *testing.T) {
 // With no store, a loaded Config keeps whatever override source the JSON produced.
 func TestApplyOverrideStoreIsNoOpWithoutStore(t *testing.T) {
 	config := &dhcplb.Config{}
-	applyOverrideStore(config, nil)
+	applyRuntimeState(config, nil, nil)
 	require.Nil(t, config.SubnetOverrides)
 }
 

@@ -123,6 +123,35 @@ func TestOverrideViewFollowsRepublish(t *testing.T) {
 	require.Equal(t, "10.0.0.8", got.Override.Host)
 }
 
+// The view must forward exact lookups to the published trie, and report no
+// match before any snapshot exists — the same contract MatchAll has.
+func TestOverrideViewLookupForwards(t *testing.T) {
+	var published atomic.Pointer[Snapshot]
+	view := &overrideView{current: func() *Snapshot { return published.Load() }}
+
+	_, ok := view.Lookup(cidr(t, "10.1.2.0/24"), func(dhcplb.SubnetOverride) bool { return true })
+	require.False(t, ok, "Lookup reported a match before the first snapshot")
+
+	published.Store(buildSnapshot(t, Delta{
+		Rules:   []Rule{{ID: 1, Prefix: cidr(t, "10.1.2.0/24"), Host: "10.0.0.9"}},
+		Version: 2,
+	}))
+
+	got, ok := view.Lookup(cidr(t, "10.1.2.0/24"), func(dhcplb.SubnetOverride) bool { return true })
+	require.True(t, ok)
+	require.Equal(t, "10.0.0.9", got.Override.Host)
+
+	// Exactness is the point: neither a longer nor a shorter prefix is the rule.
+	_, ok = view.Lookup(cidr(t, "10.1.2.0/25"), func(dhcplb.SubnetOverride) bool { return true })
+	require.False(t, ok, "Lookup matched a /25 against a /24 rule")
+	_, ok = view.Lookup(cidr(t, "10.1.0.0/16"), func(dhcplb.SubnetOverride) bool { return true })
+	require.False(t, ok, "Lookup matched a /16 against a /24 rule")
+
+	// Rejecting the sole candidate is a miss, not a fallthrough.
+	_, ok = view.Lookup(cidr(t, "10.1.2.0/24"), func(dhcplb.SubnetOverride) bool { return false })
+	require.False(t, ok, "rejected candidate still reported a match")
+}
+
 // The view satisfies the interface the request path reads through.
 var _ dhcplb.SubnetOverrideSource = (*overrideView)(nil)
 

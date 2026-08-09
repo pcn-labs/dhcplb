@@ -113,6 +113,7 @@ func main() {
 			}
 		}()
 	}
+	selection := dhcplb.NewSelectionMetrics(registry, resolvedRelayID(), *version)
 	serveMetrics(registry)
 
 	provider := NewDefaultConfigProvider()
@@ -126,7 +127,7 @@ func main() {
 	if err != nil {
 		glog.Exitf("Failed to load config: %s", err)
 	}
-	applyOverrideStore(config, store)
+	applyRuntimeState(config, store, selection)
 
 	// start watching config
 	configChan, err := dhcplb.WatchConfig(
@@ -145,9 +146,10 @@ func main() {
 		for config := range configChan {
 			glog.Info("Config changed")
 			// A reload rebuilds Config from the files, which resets the override
-			// source back to whatever the JSON held. Re-attaching the live store
-			// keeps dynamic rules in effect across a config reload.
-			applyOverrideStore(config, store)
+			// source back to whatever the JSON held and drops the metrics handle.
+			// Re-attaching both keeps dynamic rules and counters in effect across
+			// a config reload.
+			applyRuntimeState(config, store, selection)
 			server.SetConfig(config)
 		}
 	}()
@@ -191,8 +193,14 @@ func newOverrideStore(
 	return store, nil
 }
 
-// applyOverrideStore points a freshly loaded Config at the live override source.
-func applyOverrideStore(config *dhcplb.Config, store *pgstore.Store) {
+// applyRuntimeState points a freshly loaded Config at the live override source
+// and the selection counters. A reload rebuilds Config from the files, which
+// resets both back to their zero values; re-attaching here keeps dynamic rules
+// and metrics in effect across a reload.
+func applyRuntimeState(
+	config *dhcplb.Config, store *pgstore.Store, selection *dhcplb.SelectionMetrics,
+) {
+	config.Selection = selection
 	if store == nil {
 		return
 	}

@@ -44,11 +44,14 @@ type Config struct {
 	RCRatio              uint32
 	Overrides            map[string]Override
 	SubnetOverrides      SubnetOverrideSource
-	Extras               interface{}
-	CacheSize            int
-	CacheRate            int
-	Rate                 int
-	ReplyAddr            *net.UDPAddr
+	// Selection counts how packets reached a backend. Nil disables counting, so
+	// a Config built without a registry works unchanged.
+	Selection *SelectionMetrics
+	Extras    interface{}
+	CacheSize int
+	CacheRate int
+	Rate      int
+	ReplyAddr *net.UDPAddr
 }
 
 // Override represents the dhcp server or the group of dhcp servers (tier) we
@@ -70,6 +73,10 @@ type SubnetOverrideSource interface {
 	// returns the first value accept approves. Rejecting a candidate lets the
 	// search continue to a less specific match.
 	MatchAll(ip net.IP, accept func(SubnetOverride) bool) (SubnetOverride, bool)
+	// Lookup returns the rule stored at exactly network, if accept approves it.
+	// No covering or more-specific prefix is considered, so a rejected candidate
+	// is simply a miss.
+	Lookup(network *net.IPNet, accept func(SubnetOverride) bool) (SubnetOverride, bool)
 	// Len reports how many rules are held.
 	Len() int
 }

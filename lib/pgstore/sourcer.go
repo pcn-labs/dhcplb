@@ -88,6 +88,19 @@ func (v *overrideView) MatchAll(
 	return snap.Rules.MatchAll(ip, accept)
 }
 
+// Lookup forwards an exact-prefix lookup to the published trie, reporting no
+// match before the first snapshot exists.
+func (v *overrideView) Lookup(
+	network *net.IPNet, accept func(dhcplb.SubnetOverride) bool,
+) (dhcplb.SubnetOverride, bool) {
+	snap := v.current()
+	if snap == nil || snap.Rules == nil {
+		var zero dhcplb.SubnetOverride
+		return zero, false
+	}
+	return snap.Rules.Lookup(network, accept)
+}
+
 // Len reports the number of live rules, and zero before the first snapshot.
 func (v *overrideView) Len() int {
 	snap := v.current()
