@@ -9,8 +9,11 @@ package dhcplb
 
 import (
 	"context"
+	"errors"
 	"net"
 	"sync/atomic"
+	"syscall"
+	"time"
 	"unsafe"
 
 	"github.com/golang/glog"
@@ -50,8 +53,12 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 func (s *Server) SetConfig(config *Config) {
 	glog.Infof("Updating server config")
 	// update server list because Algorithm instance was recreated
-	config.Algorithm.UpdateStableServerList(s.stableServers)
-	config.Algorithm.UpdateRCServerList(s.rcServers)
+	if err := config.Algorithm.UpdateStableServerList(s.stableServers); err != nil {
+		glog.Errorf("Failed to carry the stable server list into the new config: %s", err)
+	}
+	if err := config.Algorithm.UpdateRCServerList(s.rcServers); err != nil {
+		glog.Errorf("Failed to carry the RC server list into the new config: %s", err)
+	}
 	atomic.SwapPointer((*unsafe.Pointer)(unsafe.Pointer(&s.config)), unsafe.Pointer(config))
 	// update the throttle rate
 	s.throttle.setRate(config.Rate)
@@ -63,9 +70,55 @@ func (s *Server) HasServers() bool {
 	return len(s.stableServers) > 0 || len(s.rcServers) > 0
 }
 
-// NewServer initialized a Server before returning it.
-func NewServer(config *Config, serverMode bool, personalizedLogger PersonalizedLogger) (*Server, error) {
-	conn, err := net.ListenUDP("udp", config.Addr)
+// listenWithRetry binds a UDP socket to addr, waiting for the address to
+// exist rather than failing when it does not yet. Behind an anycast VIP the
+// address is added to the host by a separate manager, and there is no
+// ordering guarantee between that manager and dhcplb at boot; a hard failure
+// here just turns a startup race into a crash loop.
+//
+// Only EADDRNOTAVAIL is waited out, because it is the one bind failure that
+// time can fix. Anything else (port in use, permission denied) is returned
+// immediately so misconfiguration stays visible. A zero interval disables the
+// wait and preserves fail-fast behaviour. The listen function is a parameter
+// so the loop can be exercised without a real address to add and remove.
+func listenWithRetry(
+	ctx context.Context, addr *net.UDPAddr, interval time.Duration,
+	listen func(*net.UDPAddr) (*net.UDPConn, error),
+) (*net.UDPConn, error) {
+	started := time.Now()
+	retried := false
+	for {
+		conn, err := listen(addr)
+		if err == nil {
+			if retried {
+				glog.Infof("Bound %s after waiting %s for the address",
+					addr, time.Since(started).Round(time.Second))
+			}
+			return conn, nil
+		}
+		if interval <= 0 || !errors.Is(err, syscall.EADDRNOTAVAIL) {
+			return nil, err
+		}
+		glog.Warningf("Address %s is not present on this host yet (waited %s): %v; retrying in %s",
+			addr, time.Since(started).Round(time.Second), err, interval)
+		retried = true
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(interval):
+		}
+	}
+}
+
+// NewServer initialized a Server before returning it. bindRetry is how long
+// to wait between attempts while the listen address is absent from the host;
+// zero fails immediately as before.
+func NewServer(
+	ctx context.Context, config *Config, serverMode bool,
+	personalizedLogger PersonalizedLogger, bindRetry time.Duration,
+) (*Server, error) {
+	conn, err := listenWithRetry(ctx, config.Addr, bindRetry,
+		func(addr *net.UDPAddr) (*net.UDPConn, error) { return net.ListenUDP("udp", addr) })
 	if err != nil {
 		return nil, err
 	}
