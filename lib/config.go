@@ -34,8 +34,10 @@ type ConfigProvider interface {
 
 // Config represents the server configuration.
 type Config struct {
-	Version              int
-	Addr                 *net.UDPAddr
+	Version int
+	// Addrs is every address the relay listens on. Empty is legal: the relay
+	// then serves no DHCP (see ListenAndServe).
+	Addrs                []*net.UDPAddr
 	Algorithm            DHCPBalancingAlgorithm
 	ServerUpdateInterval time.Duration
 	PacketBufSize        int
@@ -243,9 +245,12 @@ func WatchConfig(
 
 // configSpec holds the raw json configuration.
 type configSpec struct {
-	Path                 string
-	Version              int             `json:"version"`
-	ListenAddr           string          `json:"listen_addr"`
+	Path       string
+	Version    int    `json:"version"`
+	ListenAddr string `json:"listen_addr"`
+	// ListenAddrs is a pointer so an ABSENT key (nil) is told apart from an
+	// explicit empty list, which is legal and means "serve no DHCP".
+	ListenAddrs          *[]string       `json:"listen_addrs"`
 	Port                 int             `json:"port"`
 	AlgorithmName        string          `json:"algorithm"`
 	UpdateServerInterval int             `json:"update_server_interval"`
@@ -331,14 +336,9 @@ func newConfig(spec *configSpec, overrides map[string]Override, subnetOverrides 
 		return nil, fmt.Errorf("supported version: 4, 6 - not %d", spec.Version)
 	}
 
-	targetIP := net.ParseIP(spec.ListenAddr)
-	if targetIP == nil {
-		return nil, fmt.Errorf("unable to parse IP %s", targetIP)
-	}
-	addr := &net.UDPAddr{
-		IP:   targetIP,
-		Port: spec.Port,
-		Zone: "",
+	addrs, err := parseListenAddrs(spec)
+	if err != nil {
+		return nil, err
 	}
 
 	algo, err := spec.algorithm(provider)
@@ -362,7 +362,7 @@ func newConfig(spec *configSpec, overrides map[string]Override, subnetOverrides 
 
 	return &Config{
 		Version:   spec.Version,
-		Addr:      addr,
+		Addrs:     addrs,
 		Algorithm: algo,
 		ServerUpdateInterval: time.Duration(
 			spec.UpdateServerInterval) * time.Second,
@@ -378,6 +378,52 @@ func newConfig(spec *configSpec, overrides map[string]Override, subnetOverrides 
 		Rate:            spec.Rate,
 		ReplyAddr:       &net.UDPAddr{IP: net.ParseIP(spec.ReplyAddr)},
 	}, nil
+}
+
+// parseListenAddrs resolves the listen set for one family block.
+//
+// listen_addrs, when present, is a list of SPECIFIC addresses -- anycast VIPs
+// that may not exist on the host yet, since every socket is bound with
+// FREEBIND. The legacy single listen_addr is still read when listen_addrs is
+// absent, and may be the wildcard. Both present is refused rather than
+// guessed at.
+func parseListenAddrs(spec *configSpec) ([]*net.UDPAddr, error) {
+	if spec.ListenAddrs == nil {
+		ip := net.ParseIP(spec.ListenAddr)
+		if ip == nil {
+			return nil, fmt.Errorf("unable to parse IP %q", spec.ListenAddr)
+		}
+		return []*net.UDPAddr{{IP: ip, Port: spec.Port}}, nil
+	}
+	if spec.ListenAddr != "" {
+		return nil, fmt.Errorf("both listen_addr and listen_addrs are set; use one")
+	}
+	seen := make(map[string]bool, len(*spec.ListenAddrs))
+	addrs := make([]*net.UDPAddr, 0, len(*spec.ListenAddrs))
+	for _, raw := range *spec.ListenAddrs {
+		ip := net.ParseIP(strings.TrimSpace(raw))
+		if ip == nil {
+			return nil, fmt.Errorf("listen_addrs: unable to parse IP %q", raw)
+		}
+		if ip.IsUnspecified() {
+			return nil, fmt.Errorf("listen_addrs: %q is the wildcard; list specific "+
+				"addresses, or use listen_addr for a wildcard bind", raw)
+		}
+		is4 := ip.To4() != nil
+		if spec.Version == 4 && !is4 {
+			return nil, fmt.Errorf("listen_addrs: %q is not an IPv4 address", raw)
+		}
+		if spec.Version == 6 && is4 {
+			return nil, fmt.Errorf("listen_addrs: %q is not an IPv6 address", raw)
+		}
+		key := ip.String()
+		if seen[key] {
+			return nil, fmt.Errorf("listen_addrs: %s is listed twice", key)
+		}
+		seen[key] = true
+		addrs = append(addrs, &net.UDPAddr{IP: ip, Port: spec.Port})
+	}
+	return addrs, nil
 }
 
 func parseOverrides(file []byte, version int) (map[string]Override, *lpm.Trie[SubnetOverride], error) {

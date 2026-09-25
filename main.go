@@ -55,9 +55,6 @@ var (
 		"Maximum rows fetched per query, 0 for the default")
 	metricsAddr = flag.String("metrics-addr", "",
 		"Address to serve Prometheus metrics on, e.g. :9100. Empty disables metrics")
-	bindRetry = flag.Duration("bind-retry", 2*time.Second,
-		"How often to retry binding listen_addr while that address is absent from the "+
-			"host, e.g. an anycast VIP not yet added. 0 fails immediately instead")
 	relayID = flag.String("relay-id", "",
 		"Identity reported in metrics. Defaults to the hostname")
 	printSchema = flag.Bool("print-schema", false,
@@ -139,7 +136,10 @@ func main() {
 		glog.Exitf("Failed to watch config: %s", err)
 	}
 
-	server, err := dhcplb.NewServer(ctx, config, *serverMode, logger, *bindRetry)
+	// Every listen socket is bound with FREEBIND, so an anycast VIP that is not
+	// on the host yet binds anyway -- there is nothing to wait or retry for.
+	listenMetrics := dhcplb.NewListenerMetrics(registry, resolvedRelayID(), *version)
+	server, err := dhcplb.NewServer(ctx, config, *serverMode, logger, listenMetrics)
 	if err != nil {
 		glog.Exit(err)
 	}

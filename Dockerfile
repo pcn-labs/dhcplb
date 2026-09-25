@@ -35,11 +35,20 @@ LABEL org.opencontainers.image.title="dhcplb" \
       org.opencontainers.image.revision="${VCS_REF}" \
       org.opencontainers.image.version="${VERSION}"
 
-# tini gives the server correct PID-1 / signal handling.
-RUN apk add --no-cache tini && \
+# tini gives the server correct PID-1 / signal handling. libcap provides
+# setcap (below) and getcap (to check it).
+RUN apk add --no-cache tini libcap && \
     addgroup -S dhcplb && adduser -S -G dhcplb -H dhcplb
 
 COPY --from=test /out/dhcplb /usr/local/bin/dhcplb
+
+# Bind 67/547 as the non-root user in the HOST network namespace. A container
+# with its own netns gets Docker's per-namespace ip_unprivileged_port_start=0,
+# which is the only reason the non-root user could bind them so far; under
+# network_mode: host the host's own value (1024 on the fleet) applies and the
+# bind fails with EACCES. cap_add would not help -- Docker sets no ambient
+# set, so a non-root USER loses it -- but a FILE capability is applied on exec.
+RUN setcap cap_net_bind_service=+ep /usr/local/bin/dhcplb
 
 # Default runtime config — override by mounting your own files over
 # /etc/dhcplb/, or by pointing -config/-overrides elsewhere via CMD.

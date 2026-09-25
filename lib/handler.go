@@ -37,14 +37,21 @@ const (
 	ErrBadReply  = "E_BAD_RELAY_REPLY"
 )
 
-func (s *Server) handleConnection(ctx context.Context) {
+// handleConnection reads one packet from conn and handles it on its own
+// goroutine. conn travels with the packet, so every reply and forward leaves
+// from the listen address the packet arrived on. It returns the read error, so
+// the serve loop can tell a closed socket (stop) from a bad packet (carry on).
+func (s *Server) handleConnection(ctx context.Context, conn *net.UDPConn) error {
 	buffer := make([]byte, s.config.PacketBufSize)
-	bytesRead, peer, err := s.conn.ReadFromUDP(buffer)
+	bytesRead, peer, err := conn.ReadFromUDP(buffer)
+	if errors.Is(err, net.ErrClosed) {
+		return err
+	}
 	if err != nil || bytesRead == 0 {
 		msg := "error reading from %s: %v"
 		glog.Errorf(msg, peer, err)
 		s.logger.LogErr(time.Now(), nil, nil, peer, ErrRead, err)
-		return
+		return err
 	}
 
 	go func() {
@@ -60,11 +67,12 @@ func (s *Server) handleConnection(ctx context.Context) {
 
 		switch s.config.Version {
 		case 4:
-			s.handleRawPacketV4(ctx, buffer[:bytesRead], peer)
+			s.handleRawPacketV4(ctx, conn, buffer[:bytesRead], peer)
 		case 6:
-			s.handleRawPacketV6(ctx, buffer[:bytesRead], peer)
+			s.handleRawPacketV6(ctx, conn, buffer[:bytesRead], peer)
 		}
 	}()
+	return nil
 }
 
 func selectDestinationServer(config *Config, message *DHCPMessage) (*DHCPServer, error) {
@@ -227,7 +235,7 @@ func handleTierOverride(config *Config, tier string, message *DHCPMessage) (*DHC
 	return server, nil
 }
 
-func (s *Server) sendToServer(start time.Time, server *DHCPServer, packet []byte, peer *net.UDPAddr) error {
+func (s *Server) sendToServer(conn *net.UDPConn, start time.Time, server *DHCPServer, packet []byte, peer *net.UDPAddr) error {
 
 	// Check for connection rate
 	ok, err := s.throttle.OK(server.Address.String())
@@ -237,7 +245,7 @@ func (s *Server) sendToServer(start time.Time, server *DHCPServer, packet []byte
 		return err
 	}
 
-	_, err = s.conn.WriteTo(packet, server.udpAddr())
+	_, err = conn.WriteTo(packet, server.udpAddr())
 	if err != nil {
 		glog.Errorf("Error writing to server %s, drop due to %s", server.Hostname, err)
 		s.logger.LogErr(start, server, packet, peer, ErrWrite, err)
@@ -249,7 +257,7 @@ func (s *Server) sendToServer(start time.Time, server *DHCPServer, packet []byte
 	return nil
 }
 
-func (s *Server) handleRawPacketV4(ctx context.Context, buffer []byte, peer *net.UDPAddr) {
+func (s *Server) handleRawPacketV4(ctx context.Context, conn *net.UDPConn, buffer []byte, peer *net.UDPAddr) {
 	// runs in a separate go routine
 	start := time.Now()
 	var message DHCPMessage
@@ -261,7 +269,7 @@ func (s *Server) handleRawPacketV4(ctx context.Context, buffer []byte, peer *net
 	}
 
 	if s.server {
-		s.handleV4Server(ctx, start, packet, peer)
+		s.handleV4Server(ctx, conn, start, packet, peer)
 		return
 	}
 
@@ -288,10 +296,10 @@ func (s *Server) handleRawPacketV4(ctx context.Context, buffer []byte, peer *net
 		return
 	}
 
-	s.sendToServer(start, server, packet.ToBytes(), peer)
+	s.sendToServer(conn, start, server, packet.ToBytes(), peer)
 }
 
-func (s *Server) handleV4Server(ctx context.Context, start time.Time, packet *dhcpv4.DHCPv4, peer *net.UDPAddr) {
+func (s *Server) handleV4Server(ctx context.Context, conn *net.UDPConn, start time.Time, packet *dhcpv4.DHCPv4, peer *net.UDPAddr) {
 	if s.config.Handler == nil {
 		glog.Errorf("No handler configured. Ignoring packet")
 		s.logger.LogErr(start, nil, packet.ToBytes(), peer, ErrNoHandler, nil)
@@ -312,11 +320,11 @@ func (s *Server) handleV4Server(ctx context.Context, start time.Time, packet *dh
 		IP:   packet.GatewayIPAddr,
 		Port: dhcpv4.ServerPort,
 	}
-	s.conn.WriteTo(reply.ToBytes(), addr)
+	conn.WriteTo(reply.ToBytes(), addr)
 	s.logger.LogSuccess(start, nil, reply.ToBytes(), peer)
 }
 
-func (s *Server) handleRawPacketV6(ctx context.Context, buffer []byte, peer *net.UDPAddr) {
+func (s *Server) handleRawPacketV6(ctx context.Context, conn *net.UDPConn, buffer []byte, peer *net.UDPAddr) {
 	// runs in a separate go routine
 	start := time.Now()
 	packet, err := dhcpv6.FromBytes(buffer)
@@ -327,7 +335,7 @@ func (s *Server) handleRawPacketV6(ctx context.Context, buffer []byte, peer *net
 	}
 
 	if s.server {
-		s.handleV6Server(ctx, start, packet, peer)
+		s.handleV6Server(ctx, conn, start, packet, peer)
 		return
 	}
 
@@ -377,7 +385,7 @@ func (s *Server) handleRawPacketV6(ctx context.Context, buffer []byte, peer *net
 	}
 
 	relayMsg, _ := dhcpv6.EncapsulateRelay(packet, dhcpv6.MessageTypeRelayForward, net.IPv6zero, peer.IP)
-	s.sendToServer(start, server, relayMsg.ToBytes(), peer)
+	s.sendToServer(conn, start, server, relayMsg.ToBytes(), peer)
 }
 
 func (s *Server) handleV6RelayRepl(start time.Time, packet dhcpv6.DHCPv6, peer *net.UDPAddr) {
@@ -412,7 +420,7 @@ func (s *Server) handleV6RelayRepl(start time.Time, packet dhcpv6.DHCPv6, peer *
 	conn.Close()
 }
 
-func (s *Server) handleV6Server(ctx context.Context, start time.Time, packet dhcpv6.DHCPv6, peer *net.UDPAddr) {
+func (s *Server) handleV6Server(ctx context.Context, conn *net.UDPConn, start time.Time, packet dhcpv6.DHCPv6, peer *net.UDPAddr) {
 	reply, err := s.config.Handler.ServeDHCPv6(ctx, packet)
 	s.logger.LogSuccess(start, nil, packet.ToBytes(), peer)
 	if err != nil {
@@ -424,6 +432,6 @@ func (s *Server) handleV6Server(ctx context.Context, start time.Time, packet dhc
 		IP:   peer.IP,
 		Port: dhcpv6.DefaultServerPort,
 	}
-	s.conn.WriteTo(reply.ToBytes(), addr)
+	conn.WriteTo(reply.ToBytes(), addr)
 	s.logger.LogSuccess(start, nil, reply.ToBytes(), peer)
 }

@@ -8,7 +8,8 @@ Configuration is provided to the program via a JSON file
 {
   "v4": {
     "version": 4, // DHCP operation mode
-    "listen_addr": "0.0.0.0", // address to bind the receiving socket to (see "Binding to a VIP" below)
+    "listen_addr": "0.0.0.0", // one address to bind, may be the wildcard -- OR use:
+    // "listen_addrs": ["192.0.2.53"], // specific addresses, e.g. anycast VIPs (see "Binding to a VIP" below)
     "port": 67, // port to listen on
     "packet_buf_size": 1024, // size of buffer to allocate for incoming packet
     "update_server_interval": 30, // how often to refresh server list (in seconds)
@@ -24,19 +25,42 @@ Configuration is provided to the program via a JSON file
 
 ### Binding to a VIP
 
-`listen_addr` may be a specific address rather than the wildcard, for example an
-anycast VIP that a separate manager adds to and removes from the host. The
-socket is bound once at startup and is never rebound, so a change to
-`listen_addr` needs a restart; the hot reload covers everything else. While the
-address is absent mid-run the kernel simply delivers nothing to the socket and
-forwards from it fail, and both resume on their own when the address returns.
+`listen_addrs` takes a list of **specific** addresses to listen on, for example
+anycast VIPs that a separate manager adds to and removes from the host. Use it
+instead of `listen_addr`, not beside it: a block that sets both fails to load.
+Each entry must be an address of the block's family and not the wildcard, and
+may appear only once; `port` applies to every entry.
 
-At startup there is no ordering guarantee between the VIP manager and `dhcplb`.
-If the address is not yet on the host, `dhcplb` logs a warning and retries the
-bind every `-bind-retry` (default `2s`) until it succeeds, instead of exiting.
-Only the "address not available" failure is waited out: a port already in use or
-a permission problem still exits immediately. Set `-bind-retry=0` to restore the
-old fail-fast behaviour.
+Every listen socket is bound with `IP_FREEBIND` / `IPV6_FREEBIND`, so an
+address that is not on the host yet binds anyway. At boot there is no ordering
+guarantee between the VIP manager and `dhcplb`, and a manager that only adds
+the VIP once the node is healthy makes "absent at start" the normal case.
+The socket receives the moment the address appears, stops while it is removed,
+and resumes when it returns -- including when its device is deleted and
+recreated -- with no rebind. Any other bind failure (the port already held by a
+`0.0.0.0` socket, a permission problem) exits at startup naming the address.
+
+A packet is answered and forwarded from the socket it arrived on, so replies
+leave from the VIP the client or relay used.
+
+An empty list, `"listen_addrs": []`, is legal: `dhcplb` runs -- metrics, backend
+updates, the override store -- serves no DHCP, and logs a warning saying so.
+
+Sockets are bound once. The hot reload applies everything else, but a changed
+listen list needs a restart: until then every reload logs a warning naming the
+configured and the bound sets, and `dhcplb_listen_config_stale` reads 1.
+
+| Series | Meaning |
+| --- | --- |
+| `dhcplb_listen_addresses` | Listen sockets bound; 0 means none configured and no DHCP served |
+| `dhcplb_listen_config_stale` | 1 while the config's listen set differs from the bound set: restart pending |
+
+Both carry the `relay_id` and `family` labels, and are exposed whenever
+`-metrics-addr` is set.
+
+Run in the host network namespace (e.g. `network_mode: host`), the non-root
+image user can bind 67/547 because the binary carries the
+`cap_net_bind_service` file capability.
 
 ## Overrides
 
@@ -228,7 +252,6 @@ overrides are disabled and `dhcplb` behaves exactly as it did before.
 | `-pg-resync` | `60s` | How often to check regardless of notifications |
 | `-pg-page-size` | `5000` | Maximum rows per query |
 | `-metrics-addr` | *(disabled)* | Address for the Prometheus endpoint |
-| `-bind-retry` | `2s` | Retry interval while `listen_addr` is absent from the host; `0` fails immediately |
 | `-relay-id` | hostname | Identity reported in metrics |
 | `-print-schema` | off | Print the schema SQL to stdout and exit; applies nothing |
 

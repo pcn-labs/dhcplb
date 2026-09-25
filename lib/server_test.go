@@ -11,109 +11,167 @@ import (
 	"context"
 	"errors"
 	"net"
-	"os"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/insomniacslk/dhcp/dhcpv4"
+	"github.com/insomniacslk/dhcp/dhcpv6"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
-// bindError mimics what net.ListenUDP returns when bind(2) fails: the errno
-// wrapped in an os.SyscallError inside a net.OpError.
-func bindError(errno syscall.Errno) error {
-	return &net.OpError{Op: "listen", Net: "udp", Err: os.NewSyscallError("bind", errno)}
+func testConfig(addrs ...*net.UDPAddr) *Config {
+	return &Config{Version: 4, Addrs: addrs, Algorithm: new(modulo), PacketBufSize: 1500,
+		CacheSize: 16, CacheRate: 16, Rate: 16}
 }
 
-// failNTimes returns a listen function that fails with errno for the first n
-// calls and then hands out a real loopback socket. It records every attempt.
-func failNTimes(n int, errno syscall.Errno, attempts *int) func(*net.UDPAddr) (*net.UDPConn, error) {
-	return func(addr *net.UDPAddr) (*net.UDPConn, error) {
-		*attempts++
-		if *attempts <= n {
-			return nil, bindError(errno)
-		}
-		return net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	}
+func TestNewServerBindsEveryAddress(t *testing.T) {
+	s, err := NewServer(context.Background(), testConfig(udp("127.0.0.1:0"), udp("127.0.0.2:0")), false, nil, nil)
+	require.NoError(t, err)
+	defer s.closeListeners()
+	require.Len(t, s.conns, 2)
+	assert.Equal(t, "127.0.0.1", s.conns[0].LocalAddr().(*net.UDPAddr).IP.String())
+	assert.Equal(t, "127.0.0.2", s.conns[1].LocalAddr().(*net.UDPAddr).IP.String())
 }
 
-func TestListenWithRetryWaitsForAddress(t *testing.T) {
-	attempts := 0
-	addr := &net.UDPAddr{IP: net.IPv4(10, 99, 67, 1), Port: 67}
-	conn, err := listenWithRetry(context.Background(), addr, time.Millisecond,
-		failNTimes(3, syscall.EADDRNOTAVAIL, &attempts))
-	if err != nil {
-		t.Fatalf("expected the bind to succeed once the address appeared, got %v", err)
-	}
-	if err := conn.Close(); err != nil {
-		t.Errorf("closing the bound socket: %v", err)
-	}
-	if attempts != 4 {
-		t.Fatalf("expected 3 failed attempts and 1 success, got %d attempts", attempts)
-	}
+func TestNewServerBindsAbsentVIP(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	m := NewListenerMetrics(reg, "r", 4)
+	s, err := NewServer(context.Background(), testConfig(udp("192.0.2.67:0")), false, nil, m)
+	require.NoError(t, err)
+	defer s.closeListeners()
+	require.Len(t, s.conns, 1)
+	assert.Equal(t, 1.0, testutil.ToFloat64(m.addresses))
 }
 
-func TestListenWithRetryFailsFastOnOtherErrors(t *testing.T) {
-	attempts := 0
-	addr := &net.UDPAddr{IP: net.IPv4(10, 99, 67, 1), Port: 67}
-	conn, err := listenWithRetry(context.Background(), addr, time.Millisecond,
-		failNTimes(10, syscall.EADDRINUSE, &attempts))
-	if conn != nil {
-		_ = conn.Close()
-		t.Fatal("expected no connection on a non-retryable error")
-	}
-	if !errors.Is(err, syscall.EADDRINUSE) {
-		t.Fatalf("expected the original EADDRINUSE to be returned, got %v", err)
-	}
-	if attempts != 1 {
-		t.Fatalf("expected exactly one attempt for a non-retryable error, got %d", attempts)
-	}
+func TestNewServerEmptyListBindsNothing(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	m := NewListenerMetrics(reg, "r", 4)
+	s, err := NewServer(context.Background(), testConfig(), false, nil, m)
+	require.NoError(t, err)
+	assert.Empty(t, s.conns)
+	assert.Equal(t, 0.0, testutil.ToFloat64(m.addresses))
 }
 
-func TestListenWithRetryZeroIntervalDisablesRetry(t *testing.T) {
-	attempts := 0
-	addr := &net.UDPAddr{IP: net.IPv4(10, 99, 67, 1), Port: 67}
-	conn, err := listenWithRetry(context.Background(), addr, 0,
-		failNTimes(10, syscall.EADDRNOTAVAIL, &attempts))
-	if conn != nil {
-		_ = conn.Close()
-		t.Fatal("expected no connection when retry is disabled")
-	}
-	if !errors.Is(err, syscall.EADDRNOTAVAIL) {
-		t.Fatalf("expected EADDRNOTAVAIL to surface when retry is disabled, got %v", err)
-	}
-	if attempts != 1 {
-		t.Fatalf("expected exactly one attempt with retry disabled, got %d", attempts)
-	}
+func TestNewServerClosesOnPartialBindFailure(t *testing.T) {
+	taken, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	defer func() { _ = taken.Close() }()
+
+	// The first address binds a FIXED port so the test can prove it was
+	// released: rebinding it only succeeds if NewServer closed it.
+	probe, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 3)})
+	require.NoError(t, err)
+	free := probe.LocalAddr().(*net.UDPAddr)
+	require.NoError(t, probe.Close())
+
+	_, err = NewServer(context.Background(), testConfig(free, taken.LocalAddr().(*net.UDPAddr)), false, nil, nil)
+	require.ErrorContains(t, err, taken.LocalAddr().String())
+	require.True(t, errors.Is(err, syscall.EADDRINUSE), "got %v", err)
+
+	again, err := net.ListenUDP("udp4", free)
+	require.NoError(t, err, "the socket opened before the failure was not closed")
+	_ = again.Close()
 }
 
-func TestListenWithRetryStopsWhenContextEnds(t *testing.T) {
-	attempts := 0
-	addr := &net.UDPAddr{IP: net.IPv4(10, 99, 67, 1), Port: 67}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+func TestEmptyListenAndServeReturnsWhenContextEnds(t *testing.T) {
+	s, err := NewServer(context.Background(), testConfig(), true, nil, nil)
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
-	conn, err := listenWithRetry(ctx, addr, time.Millisecond,
-		failNTimes(1<<30, syscall.EADDRNOTAVAIL, &attempts))
-	if conn != nil {
-		_ = conn.Close()
-		t.Fatal("expected no connection when the context ends first")
-	}
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("expected the context error, got %v", err)
-	}
-	if attempts < 2 {
-		t.Fatalf("expected the loop to keep retrying until the context ended, got %d attempts", attempts)
+	require.ErrorIs(t, s.ListenAndServe(ctx), context.DeadlineExceeded)
+}
+
+func TestSetConfigFlagsAChangedListenSet(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	m := NewListenerMetrics(reg, "r", 4)
+	s, err := NewServer(context.Background(), testConfig(udp("127.0.0.1:0")), true, nil, m)
+	require.NoError(t, err)
+	defer s.closeListeners()
+	// Compare against what was CONFIGURED, not the kernel-chosen port.
+	configured := s.bound[0]
+
+	s.SetConfig(testConfig(configured, udp("192.0.2.9:67")))
+	assert.Equal(t, 1.0, testutil.ToFloat64(m.stale))
+	s.SetConfig(testConfig(configured))
+	assert.Equal(t, 0.0, testutil.ToFloat64(m.stale))
+}
+
+// A reader whose socket has been closed must stop, not spin: the serve loop
+// ends on net.ErrClosed. Spinning here once flooded a test run with 17920
+// "use of closed network connection" errors and starved a timing-sensitive
+// test.
+func TestHandleConnectionReportsClosedSocket(t *testing.T) {
+	s, err := NewServer(context.Background(), testConfig(udp("127.0.0.1:0")), true, nil, nil)
+	require.NoError(t, err)
+	conn := s.conns[0]
+	s.closeListeners()
+	require.ErrorIs(t, s.handleConnection(context.Background(), conn), net.ErrClosed)
+}
+
+func TestServeLoopStopsWhenItsSocketCloses(t *testing.T) {
+	s, err := NewServer(context.Background(), testConfig(udp("127.0.0.1:0")), true, nil, nil)
+	require.NoError(t, err)
+	conn := s.conns[0] // taken before closeListeners clears the slice
+	done := make(chan struct{})
+	go func() {
+		s.serve(context.Background(), conn)
+		close(done)
+	}()
+	s.closeListeners()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the serve loop kept running after its socket was closed")
 	}
 }
 
-// The retry loop keys off syscall.EADDRNOTAVAIL through errors.Is. This pins
-// the assumption that the real net package wraps bind(2) errors in a chain
-// errors.Is can walk, using an address that is never local (TEST-NET-1).
-func TestRealBindToMissingAddressIsAddrNotAvail(t *testing.T) {
-	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1)})
-	if err == nil {
-		_ = conn.Close()
-		t.Skip("192.0.2.1 is local on this host; cannot exercise the missing-address path")
+// echoHandler answers every v4 packet with itself, so server mode replies
+// without any backend.
+type echoHandler struct{}
+
+func (echoHandler) ServeDHCPv4(_ context.Context, p *dhcpv4.DHCPv4) (*dhcpv4.DHCPv4, error) {
+	return p, nil
+}
+
+func (echoHandler) ServeDHCPv6(_ context.Context, p dhcpv6.DHCPv6) (dhcpv6.DHCPv6, error) {
+	return p, nil
+}
+
+// A reply leaves from the listen socket the request ARRIVED on -- so behind
+// anycast it comes from the VIP the relay used, not from whichever socket was
+// bound first. Server mode sends the reply to giaddr:67, so the "relay" here
+// binds 67 on its own loopback address (the test container runs as root).
+func TestReplyLeavesFromTheArrivingSocket(t *testing.T) {
+	relay, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 4), Port: dhcpv4.ServerPort})
+	if err != nil {
+		t.Skipf("cannot bind the relay's port 67 here: %v", err)
 	}
-	if !errors.Is(err, syscall.EADDRNOTAVAIL) {
-		t.Fatalf("expected EADDRNOTAVAIL from binding a non-local address, got %v", err)
+	defer func() { _ = relay.Close() }()
+
+	cfg := testConfig(udp("127.0.0.2:0"), udp("127.0.0.3:0"))
+	cfg.Handler = echoHandler{}
+	s, err := NewServer(context.Background(), cfg, true, nil, nil)
+	require.NoError(t, err)
+	defer s.closeListeners()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = s.ListenAndServe(ctx) }()
+
+	for _, target := range s.conns {
+		req, err := dhcpv4.NewDiscovery(net.HardwareAddr{2, 0, 0, 0, 0, 1})
+		require.NoError(t, err)
+		req.GatewayIPAddr = net.IPv4(127, 0, 0, 4)
+		_, err = relay.WriteToUDP(req.ToBytes(), target.LocalAddr().(*net.UDPAddr))
+		require.NoError(t, err)
+
+		buf := make([]byte, 1500)
+		require.NoError(t, relay.SetReadDeadline(time.Now().Add(2*time.Second)))
+		_, from, err := relay.ReadFromUDP(buf)
+		require.NoError(t, err)
+		assert.Equal(t, target.LocalAddr().String(), from.String())
 	}
 }

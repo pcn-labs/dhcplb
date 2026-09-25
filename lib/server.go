@@ -10,10 +10,9 @@ package dhcplb
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"sync/atomic"
-	"syscall"
-	"time"
 	"unsafe"
 
 	"github.com/golang/glog"
@@ -21,8 +20,13 @@ import (
 
 // UDP acceptor
 type Server struct {
-	server        bool
-	conn          *net.UDPConn
+	server bool
+	// conns holds one socket per listen address, bound once at start.
+	conns []*net.UDPConn
+	// bound is the CONFIGURED listen set conns were opened for, compared on
+	// every reload to detect a change that needs a restart.
+	bound         []*net.UDPAddr
+	listenMetrics *ListenerMetrics
 	logger        *loggerHelper
 	config        *Config
 	stableServers []*DHCPServer
@@ -36,17 +40,24 @@ func (s *Server) GetConfig() *Config {
 	return s.config
 }
 
-// ListenAndServe starts the server
+// ListenAndServe runs one reader per listen socket and returns when ctx ends.
+// With no listen addresses it serves no DHCP but keeps the process -- metrics,
+// backend updates, the override store -- alive, and says so once.
 func (s *Server) ListenAndServe(ctx context.Context) error {
 	if !s.server {
 		s.startUpdatingServerList()
 	}
-
-	glog.Infof("Started server, processing DHCP requests...")
-
-	for {
-		s.handleConnection(ctx)
+	if len(s.conns) == 0 {
+		glog.Warningf("No listen addresses configured for v%d; DHCP is not being served. "+
+			"Add them to listen_addrs and restart dhcplb.", s.config.Version)
 	}
+	for _, conn := range s.conns {
+		glog.Infof("Listening on %s", conn.LocalAddr())
+		go s.serve(ctx, conn)
+	}
+	glog.Infof("Started server, processing DHCP requests...")
+	<-ctx.Done()
+	return ctx.Err()
 }
 
 // SetConfig updates the server config
@@ -62,6 +73,16 @@ func (s *Server) SetConfig(config *Config) {
 	atomic.SwapPointer((*unsafe.Pointer)(unsafe.Pointer(&s.config)), unsafe.Pointer(config))
 	// update the throttle rate
 	s.throttle.setRate(config.Rate)
+	// Sockets are bound once, so a changed listen set cannot be applied here.
+	// Say so on every reload while it differs, rather than logging "Config
+	// changed" and silently serving the old set.
+	stale := listenSetDiffers(s.bound, config.Addrs)
+	if stale {
+		glog.Warningf("Listen addresses in the config file %v differ from the bound set %v; "+
+			"restart dhcplb to apply them. Still serving on the bound set.",
+			listenKeys(config.Addrs), listenKeys(s.bound))
+	}
+	s.listenMetrics.setStale(stale)
 	glog.Infof("Updated server config")
 }
 
@@ -70,79 +91,62 @@ func (s *Server) HasServers() bool {
 	return len(s.stableServers) > 0 || len(s.rcServers) > 0
 }
 
-// listenWithRetry binds a UDP socket to addr, waiting for the address to
-// exist rather than failing when it does not yet. Behind an anycast VIP the
-// address is added to the host by a separate manager, and there is no
-// ordering guarantee between that manager and dhcplb at boot; a hard failure
-// here just turns a startup race into a crash loop.
-//
-// Only EADDRNOTAVAIL is waited out, because it is the one bind failure that
-// time can fix. Anything else (port in use, permission denied) is returned
-// immediately so misconfiguration stays visible. A zero interval disables the
-// wait and preserves fail-fast behaviour. The listen function is a parameter
-// so the loop can be exercised without a real address to add and remove.
-func listenWithRetry(
-	ctx context.Context, addr *net.UDPAddr, interval time.Duration,
-	listen func(*net.UDPAddr) (*net.UDPConn, error),
-) (*net.UDPConn, error) {
-	started := time.Now()
-	retried := false
-	for {
-		conn, err := listen(addr)
-		if err == nil {
-			if retried {
-				glog.Infof("Bound %s after waiting %s for the address",
-					addr, time.Since(started).Round(time.Second))
-			}
-			return conn, nil
-		}
-		if interval <= 0 || !errors.Is(err, syscall.EADDRNOTAVAIL) {
-			return nil, err
-		}
-		glog.Warningf("Address %s is not present on this host yet (waited %s): %v; retrying in %s",
-			addr, time.Since(started).Round(time.Second), err, interval)
-		retried = true
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(interval):
-		}
-	}
-}
-
-// NewServer initialized a Server before returning it. bindRetry is how long
-// to wait between attempts while the listen address is absent from the host;
-// zero fails immediately as before.
+// NewServer binds one FREEBIND socket per configured listen address. An
+// address that is not on the host yet binds anyway (see listenFreebind); any
+// other bind failure closes what was opened and names the address, because a
+// relay serving on some of its VIPs is harder to diagnose than one that
+// refuses to start. listenMetrics may be nil.
 func NewServer(
 	ctx context.Context, config *Config, serverMode bool,
-	personalizedLogger PersonalizedLogger, bindRetry time.Duration,
+	personalizedLogger PersonalizedLogger, listenMetrics *ListenerMetrics,
 ) (*Server, error) {
-	conn, err := listenWithRetry(ctx, config.Addr, bindRetry,
-		func(addr *net.UDPAddr) (*net.UDPConn, error) { return net.ListenUDP("udp", addr) })
-	if err != nil {
-		return nil, err
-	}
-
-	// setup logger
-	var loggerHelper = &loggerHelper{
-		version:            config.Version,
-		personalizedLogger: personalizedLogger,
-	}
-
 	server := &Server{
 		server: serverMode,
-		conn:   conn,
-		logger: loggerHelper,
-		config: config,
+		logger: &loggerHelper{
+			version:            config.Version,
+			personalizedLogger: personalizedLogger,
+		},
+		config:        config,
+		listenMetrics: listenMetrics,
 	}
+	for _, addr := range config.Addrs {
+		conn, err := listenFreebind(ctx, addr)
+		if err != nil {
+			server.closeListeners()
+			return nil, fmt.Errorf("binding listen address %s: %w", addr, err)
+		}
+		server.conns = append(server.conns, conn)
+		server.bound = append(server.bound, addr)
+	}
+	listenMetrics.setBound(len(server.conns))
+	listenMetrics.setStale(false)
 
 	glog.Infof("Setting up throttle: Cache Size: %d - Cache Rate: %d - Request Rate: %d",
 		config.CacheSize, config.CacheRate, config.Rate)
 	throttle, err := NewThrottle(config.CacheSize, config.CacheRate, config.Rate)
 	if err != nil {
+		server.closeListeners()
 		return nil, err
 	}
 	server.throttle = throttle
 
 	return server, nil
+}
+
+// serve reads conn until it is closed. Other read errors are logged per packet
+// by handleConnection and the loop carries on, as the single-socket loop did.
+func (s *Server) serve(ctx context.Context, conn *net.UDPConn) {
+	for {
+		if err := s.handleConnection(ctx, conn); errors.Is(err, net.ErrClosed) {
+			return
+		}
+	}
+}
+
+// closeListeners releases every bound socket.
+func (s *Server) closeListeners() {
+	for _, c := range s.conns {
+		_ = c.Close()
+	}
+	s.conns = nil
 }
