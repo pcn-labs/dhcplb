@@ -176,3 +176,14 @@ func currentVersion(t *testing.T, pool *pgxpool.Pool) int64 {
 		`SELECT version FROM dhcplb_config_version WHERE id = 1`).Scan(&v))
 	return v
 }
+
+// insertTierMode adds a tier with an explicit mode and returns its id.
+func insertTierMode(t *testing.T, pool *pgxpool.Pool, name string, family int, mode string) int64 {
+	t.Helper()
+	var id int64
+	err := pool.QueryRow(testCtx(t),
+		`INSERT INTO dhcplb_tier (name, family, mode) VALUES ($1, $2, $3) RETURNING id`,
+		name, family, mode).Scan(&id)
+	require.NoError(t, err)
+	return id
+}

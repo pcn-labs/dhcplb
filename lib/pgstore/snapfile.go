@@ -20,7 +20,7 @@ import (
 
 // snapFormatVersion is the on-disk layout version. A snapshot written by a
 // different version is treated as absent rather than guessed at.
-const snapFormatVersion = 1
+const snapFormatVersion = 2
 
 // errNoSnapshot reports that no usable snapshot exists on disk. Callers treat it
 // the same as a corrupt one: escalate to a full read.
@@ -30,9 +30,9 @@ var errNoSnapshot = errors.New("no usable snapshot")
 // the database: the row state, and the cursor it corresponds to.
 //
 // It exists so that a relay restarting during a database outage comes back with
-// the rules it had, rather than with none. Because servers and tiers are stored
-// too, that includes the backend inventory — without which the relay would have
-// nothing to route to at all.
+// the rules it had, rather than with none. Because servers and tiers (with
+// their mode) are stored too, that includes the backend inventory — without
+// which the relay would have nothing to route to at all.
 type snapFile struct {
 	FormatVersion int        `json:"format_version"`
 	WrittenAt     time.Time  `json:"written_at"`

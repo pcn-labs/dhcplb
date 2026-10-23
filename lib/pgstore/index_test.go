@@ -319,9 +319,9 @@ func TestPoolAssignment(t *testing.T) {
 
 	require.Len(t, snap.Stable, 1)
 	require.Len(t, snap.RC, 1)
-	require.Len(t, snap.Tiers["special"], 1,
+	require.Len(t, snap.Tiers["special"].Servers, 1,
 		"a tier-only server is reachable through its tier")
-	require.Equal(t, "10.0.0.3", snap.Tiers["special"][0].Hostname)
+	require.Equal(t, "10.0.0.3", snap.Tiers["special"].Servers[0].Hostname)
 }
 
 func TestOtherFamilyRowsIgnored(t *testing.T) {
@@ -429,4 +429,23 @@ func TestDeltaEmpty(t *testing.T) {
 	require.False(t, Delta{Servers: []Server{{ID: 1}}}.Empty())
 	require.False(t, Delta{Tiers: []Tier{{ID: 1}}}.Empty())
 	require.False(t, Delta{Members: []Member{{ID: 1}}}.Empty())
+}
+
+func TestIndexCarriesTierMode(t *testing.T) {
+	d := seed(t)
+	d.Tiers = append(d.Tiers, Tier{ID: 11, Name: "isc", Family: 4, Mode: TierModeFanOut})
+	d.Members = append(d.Members, Member{ID: 101, TierID: 11, ServerID: 1})
+	snap, err := newRebuildIndex(4).Reset(d)
+	require.NoError(t, err)
+	require.True(t, snap.Tiers["isc"].FanOut)
+	require.False(t, snap.Tiers["edge"].FanOut)
+	require.Len(t, snap.Tiers["isc"].Servers, 1)
+}
+
+func TestIndexCarriesAllDown(t *testing.T) {
+	d := seed(t)
+	d.Tiers[0].AllDown = "closed"
+	snap, err := newRebuildIndex(4).Reset(d)
+	require.NoError(t, err)
+	require.Equal(t, dhcplb.AllDownClosed, snap.Tiers["edge"].AllDown)
 }

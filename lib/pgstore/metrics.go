@@ -185,8 +185,8 @@ func countServers(snap *Snapshot) int {
 	for _, s := range snap.RC {
 		seen[s.Hostname] = struct{}{}
 	}
-	for _, members := range snap.Tiers {
-		for _, s := range members {
+	for _, info := range snap.Tiers {
+		for _, s := range info.Servers {
 			seen[s.Hostname] = struct{}{}
 		}
 	}

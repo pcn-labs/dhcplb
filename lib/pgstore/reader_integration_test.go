@@ -279,3 +279,17 @@ func TestReadVersionErrorsWhenRowMissing(t *testing.T) {
 	_, err = r.ReadAll(ctx)
 	require.Error(t, err)
 }
+
+func TestReadReturnsTierMode(t *testing.T) {
+	pool := testPool(t)
+	r := newReader(pool, 4, 0)
+	insertTierMode(t, pool, "isc", 4, "fanout")
+	_, err := pool.Exec(testCtx(t), `UPDATE dhcplb_tier SET all_down = 'fallthrough' WHERE name = 'isc'`)
+	require.NoError(t, err)
+
+	d, err := r.ReadAll(testCtx(t))
+	require.NoError(t, err)
+	require.Len(t, d.Tiers, 1)
+	require.Equal(t, TierModeFanOut, d.Tiers[0].Mode)
+	require.Equal(t, "fallthrough", d.Tiers[0].AllDown)
+}

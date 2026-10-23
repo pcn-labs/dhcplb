@@ -75,26 +75,28 @@ func (s *Server) handleConnection(ctx context.Context, conn *net.UDPConn) error 
 	return nil
 }
 
-func selectDestinationServer(config *Config, message *DHCPMessage) (*DHCPServer, error) {
+// selectDestinationServer returns where a packet goes: one server, or every
+// member of a fan-out tier.
+func selectDestinationServer(config *Config, message *DHCPMessage) ([]*DHCPServer, error) {
 	// MAC override is most specific — check first.
-	server, err := handleOverride(config, message)
+	servers, err := handleOverride(config, message)
 	if err != nil {
 		glog.Errorf("Error handling MAC override, drop due to: %s", err)
 		return nil, err
 	}
-	if server != nil {
+	if servers != nil {
 		config.Selection.observeStage(stageMAC)
-		return server, nil
+		return servers, nil
 	}
 	// The subnet the relay named in option 118, matched exactly.
-	server, err = handleCIDROverride(config, message)
+	servers, err = handleCIDROverride(config, message)
 	if err != nil {
 		glog.Errorf("Error handling CIDR override, drop due to: %s", err)
 		return nil, err
 	}
-	if server != nil {
+	if servers != nil {
 		config.Selection.observeStage(stageCIDR)
-		return server, nil
+		return servers, nil
 	}
 	// A CIDR was announced and trusted but matched no live rule. Routing carries
 	// on via giaddr, which is why this needs saying out loud.
@@ -102,21 +104,22 @@ func selectDestinationServer(config *Config, message *DHCPMessage) (*DHCPServer,
 		config.Selection.observeIgnored(cidrNoExactRule)
 	}
 	// Subnet override on the relay address — checked when nothing above matched.
-	server, err = handleSubnetOverride(config, message)
+	servers, err = handleSubnetOverride(config, message)
 	if err != nil {
 		glog.Errorf("Error handling subnet override, drop due to: %s", err)
 		return nil, err
 	}
-	if server != nil {
+	if servers != nil {
 		config.Selection.observeStage(stageGiaddr)
-		return server, nil
+		return servers, nil
 	}
 	// Fall back to normal load-balanced selection.
-	server, err = config.Algorithm.SelectRatioBasedDhcpServer(message)
-	if err == nil && server != nil {
-		config.Selection.observeStage(stageBalance)
+	server, err := config.Algorithm.SelectRatioBasedDhcpServer(message)
+	if err != nil || server == nil {
+		return nil, err
 	}
-	return server, err
+	config.Selection.observeStage(stageBalance)
+	return []*DHCPServer{server}, nil
 }
 
 // expirationLayout is the timestamp format used by override expiration fields,
@@ -143,16 +146,20 @@ func overrideActive(o Override, kind string, id fmt.Stringer) bool {
 	return true
 }
 
-// serverForOverride resolves an override to a concrete server. Load-time
+// serverForOverride resolves an override to its destinations. Load-time
 // validation guarantees at least one of Host or Tier is set, with Host winning.
-func serverForOverride(config *Config, o Override, message *DHCPMessage) (*DHCPServer, error) {
+func serverForOverride(config *Config, o Override, message *DHCPMessage) ([]*DHCPServer, error) {
 	if o.Host != "" {
-		return handleHostOverride(config, o.Host)
+		server, err := handleHostOverride(config, o.Host)
+		if err != nil {
+			return nil, err
+		}
+		return []*DHCPServer{server}, nil
 	}
 	return handleTierOverride(config, o.Tier, message)
 }
 
-func handleOverride(config *Config, message *DHCPMessage) (*DHCPServer, error) {
+func handleOverride(config *Config, message *DHCPMessage) ([]*DHCPServer, error) {
 	override, ok := config.Overrides[message.Mac.String()]
 	if !ok {
 		return nil, nil
@@ -164,7 +171,7 @@ func handleOverride(config *Config, message *DHCPMessage) (*DHCPServer, error) {
 	return serverForOverride(config, override, message)
 }
 
-func handleSubnetOverride(config *Config, message *DHCPMessage) (*DHCPServer, error) {
+func handleSubnetOverride(config *Config, message *DHCPMessage) ([]*DHCPServer, error) {
 	// Subnet overrides match on the relay agent IP. An absent or unspecified
 	// gateway (e.g. a non-relayed DHCPv4 packet with giaddr 0.0.0.0) carries no
 	// relay information, so it never matches — not even a 0.0.0.0/0 rule.
@@ -191,7 +198,7 @@ func handleSubnetOverride(config *Config, message *DHCPMessage) (*DHCPServer, er
 // and a broader rule is a different statement; a more specific rule does not
 // either, because it covers only part of that subnet. Anything short of an exact
 // live rule falls through to the giaddr stage.
-func handleCIDROverride(config *Config, message *DHCPMessage) (*DHCPServer, error) {
+func handleCIDROverride(config *Config, message *DHCPMessage) ([]*DHCPServer, error) {
 	if message.SubnetCIDR == nil || config.SubnetOverrides == nil ||
 		config.SubnetOverrides.Len() == 0 {
 		return nil, nil
@@ -219,20 +226,55 @@ func handleHostOverride(config *Config, host string) (*DHCPServer, error) {
 	return server, nil
 }
 
-func handleTierOverride(config *Config, tier string, message *DHCPMessage) (*DHCPServer, error) {
-	servers, err := config.HostSourcer.GetServersFromTier(tier)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get servers from tier: %w", err)
+// handleTierOverride resolves a tier. A fan-out tier from a TierSourcer goes to
+// every member, bypassing the algorithm, option 54 and backend health; any
+// other tier goes to the one member the algorithm picks.
+func handleTierOverride(config *Config, tier string, message *DHCPMessage) ([]*DHCPServer, error) {
+	var info TierInfo
+	if ts, ok := config.HostSourcer.(TierSourcer); ok {
+		var err error
+		info, err = ts.GetTier(tier)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get servers from tier: %w", err)
+		}
+	} else {
+		servers, err := config.HostSourcer.GetServersFromTier(tier)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get servers from tier: %w", err)
+		}
+		info.Servers = servers
 	}
-	if len(servers) == 0 {
+	if len(info.Servers) == 0 {
 		return nil, fmt.Errorf("sourcer returned no servers")
 	}
+	if info.FanOut {
+		config.Selection.observeFanOut()
+		return append([]*DHCPServer(nil), info.Servers...), nil
+	}
+	// Every member marked down: the tier's all-down policy decides. Only
+	// rendezvous consults health, so under any other algorithm the marks --
+	// and so the policy -- do not apply.
+	if _, aware := config.Algorithm.(backendAware); aware && config.Backends.allDown(info.Servers) {
+		policy := info.AllDown.orOpen()
+		if !message.allDownCounted {
+			message.allDownCounted = true
+			config.Selection.observeAllDown("tier", tier, policy)
+		}
+		switch policy {
+		case AllDownClosed:
+			return nil, fmt.Errorf("tier %q: %w", tier, errAllDown)
+		case AllDownFallThrough:
+			// No destinations and no error: the caller carries on with the
+			// next selection stage, as if this rule had not matched.
+			return nil, nil
+		}
+	}
 	// pick server according to the configured algorithm
-	server, err := config.Algorithm.SelectServerFromList(servers, message)
+	server, err := config.Algorithm.SelectServerFromList(info.Servers, message)
 	if err != nil {
 		return nil, fmt.Errorf("failed to select server: %w", err)
 	}
-	return server, nil
+	return []*DHCPServer{server}, nil
 }
 
 func (s *Server) sendToServer(conn *net.UDPConn, start time.Time, server *DHCPServer, packet []byte, peer *net.UDPAddr) error {
@@ -278,6 +320,7 @@ func (s *Server) handleRawPacketV4(ctx context.Context, conn *net.UDPConn, buffe
 	message.ClientID = packet.ClientHWAddr
 	message.Mac = packet.ClientHWAddr
 	message.GatewayIP = packet.GatewayIPAddr
+	message.ServerID = packet.ServerIdentifier()
 	var cidrWhy cidrReason
 	message.SubnetCIDR, cidrWhy = subnetSelectionCIDR(packet, message.GatewayIP)
 	s.config.Selection.observeIgnored(cidrWhy)
@@ -289,14 +332,20 @@ func (s *Server) handleRawPacketV4(ctx context.Context, conn *net.UDPConn, buffe
 
 	packet.HopCount++
 
-	server, err := selectDestinationServer(s.config, &message)
+	servers, err := selectDestinationServer(s.config, &message)
 	if err != nil {
 		glog.Errorf("%s, Drop due to %s", packet.Summary(), err)
 		s.logger.LogErr(start, nil, packet.ToBytes(), peer, ErrNoServer, err)
 		return
 	}
 
-	s.sendToServer(conn, start, server, packet.ToBytes(), peer)
+	// Serialised once: every destination gets the same bytes, hop count
+	// included. Each send is throttled and logged on its own, so one failing
+	// destination does not stop the rest.
+	out := packet.ToBytes()
+	for _, server := range servers {
+		_ = s.sendToServer(conn, start, server, out, peer)
+	}
 }
 
 func (s *Server) handleV4Server(ctx context.Context, conn *net.UDPConn, start time.Time, packet *dhcpv4.DHCPv4, peer *net.UDPAddr) {
@@ -377,7 +426,7 @@ func (s *Server) handleRawPacketV6(ctx context.Context, conn *net.UDPConn, buffe
 		message.Serial = vendorData.Serial
 	}
 
-	server, err := selectDestinationServer(s.config, &message)
+	servers, err := selectDestinationServer(s.config, &message)
 	if err != nil {
 		glog.Errorf("%s, Drop due to %s", packet.Summary(), err)
 		s.logger.LogErr(start, nil, packet.ToBytes(), peer, ErrNoServer, err)
@@ -385,7 +434,11 @@ func (s *Server) handleRawPacketV6(ctx context.Context, conn *net.UDPConn, buffe
 	}
 
 	relayMsg, _ := dhcpv6.EncapsulateRelay(packet, dhcpv6.MessageTypeRelayForward, net.IPv6zero, peer.IP)
-	s.sendToServer(conn, start, server, relayMsg.ToBytes(), peer)
+	out := relayMsg.ToBytes()
+	// The schema forbids v6 fan-out, so this is one destination.
+	for _, server := range servers {
+		_ = s.sendToServer(conn, start, server, out, peer)
+	}
 }
 
 func (s *Server) handleV6RelayRepl(start time.Time, packet dhcpv6.DHCPv6, peer *net.UDPAddr) {

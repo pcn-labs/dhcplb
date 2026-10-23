@@ -5,7 +5,7 @@
     "port": 67,
     "packet_buf_size": 1024,
     "update_server_interval": 1,
-    "algorithm": "xid",
+    "algorithm": "rendezvous",
     "host_sourcer": "pg:",
     "rc_ratio": 0,
     "throttle_cache_size": 1024,

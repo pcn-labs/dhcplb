@@ -1,6 +1,6 @@
 -- dhcplb dynamic override schema.
 --
--- SCHEMA VERSION: 1
+-- SCHEMA VERSION: 3
 --   Keep the number above in step with pgstore.SchemaVersion in Go. A test
 --   asserts they match, because a binary expecting columns the database does not
 --   have would otherwise fail at sync time rather than at startup.
@@ -43,7 +43,7 @@ CREATE TABLE IF NOT EXISTS dhcplb_schema_version (
   applied_at timestamptz NOT NULL DEFAULT now()
 );
 
-INSERT INTO dhcplb_schema_version (id, version) VALUES (1, 1)
+INSERT INTO dhcplb_schema_version (id, version) VALUES (1, 3)
      ON CONFLICT (id) DO UPDATE
         SET version    = GREATEST(dhcplb_schema_version.version, EXCLUDED.version),
             applied_at = now();
@@ -149,15 +149,30 @@ CREATE TABLE IF NOT EXISTS dhcplb_tier (
   id         bigint   GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   name       text     NOT NULL CHECK (name <> ''),
   family     smallint NOT NULL CHECK (family IN (4, 6)),
+  -- balance: a packet goes to one member, chosen by the balancing algorithm.
+  -- fanout: a packet goes to EVERY live member, so a DHCP failover pair behind
+  -- the tier decides between itself who answers. v4 only.
+  mode       text     NOT NULL DEFAULT 'balance' CHECK (mode IN ('balance', 'fanout')),
+  -- What happens when every member is marked down by the health intake (with
+  -- the rendezvous algorithm): open = carry on as if nothing were marked,
+  -- closed = drop, fallthrough = skip this tier's rule and continue with the
+  -- next selection stage.
+  all_down   text     NOT NULL DEFAULT 'open'
+             CHECK (all_down IN ('open', 'closed', 'fallthrough')),
   version    bigint   NOT NULL DEFAULT 0,
   deleted_at timestamptz,
-  UNIQUE (id, family)
+  UNIQUE (id, family),
+  CONSTRAINT dhcplb_tier_fanout_v4 CHECK (mode = 'balance' OR family = 4)
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS dhcplb_tier_uniq
   ON dhcplb_tier (name, family) WHERE deleted_at IS NULL;
 CREATE INDEX IF NOT EXISTS dhcplb_tier_version
   ON dhcplb_tier (version, id);
+
+-- Added in schema version 3; re-applying this file to an older database adds it.
+ALTER TABLE dhcplb_tier ADD COLUMN IF NOT EXISTS all_down text NOT NULL DEFAULT 'open'
+  CHECK (all_down IN ('open', 'closed', 'fallthrough'));
 
 -- ── Tier membership ─────────────────────────────────────────────────────────
 -- Pure membership. Host and port live on the server row, so "add to tier" and

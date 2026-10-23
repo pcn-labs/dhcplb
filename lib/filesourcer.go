@@ -183,12 +183,19 @@ func (fs *FileSourcer) watchFsnotifyEvents() {
 	}
 }
 
-// GetStableServers returns a list of stable dhcp servers
+// GetStableServers returns a list of stable dhcp servers. It takes the read
+// lock because the fsnotify goroutine replaces the list under the write lock
+// while the updater and the backend status read it.
 func (fs *FileSourcer) GetStableServers() ([]*DHCPServer, error) {
+	fs.lock.RLock()
+	defer fs.lock.RUnlock()
 	return fs.stableServers, nil
 }
 
-// GetRCServers returns a list of rc dhcp servers
+// GetRCServers returns a list of rc dhcp servers, under the read lock (see
+// GetStableServers).
 func (fs *FileSourcer) GetRCServers() ([]*DHCPServer, error) {
+	fs.lock.RLock()
+	defer fs.lock.RUnlock()
 	return fs.rcServers, nil
 }

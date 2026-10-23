@@ -11,6 +11,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"net"
 	"net/http"
 	_ "net/http/pprof"
 	"os"
@@ -29,6 +30,11 @@ import (
 // the JSON config so a password never appears in a process listing or a
 // config file.
 const defaultDSNEnv = "DHCPLB_PG_DSN"
+
+// defaultHealthTokenEnv is the environment variable consulted for the backend
+// health API's bearer token, for the same reason the DSN comes from the
+// environment: a secret never appears in a process listing or a config file.
+const defaultHealthTokenEnv = "DHCPLB_HEALTH_TOKEN"
 
 // Program parameters
 var (
@@ -60,6 +66,14 @@ var (
 	printSchema = flag.Bool("print-schema", false,
 		"Print the override schema SQL to stdout and exit. Applies nothing; pipe it "+
 			"to psql yourself")
+	healthAddr = flag.String("health-addr", "",
+		"Address to serve the backend health API on, e.g. 10.0.0.5:9200. Empty "+
+			"disables it. DHCPv4 only; bind it to a management address")
+	healthTokenEnv = flag.String("health-token-env", defaultHealthTokenEnv,
+		"Name of the environment variable holding the backend health API bearer token")
+	healthStateFile = flag.String("health-state-file", "",
+		"Where the backend health API saves its state, so health marks survive a "+
+			"restart. Required with -health-addr")
 )
 
 func main() {
@@ -100,6 +114,10 @@ func main() {
 	logger := NewGlogLogger()
 
 	registry := prometheus.NewRegistry()
+	// One view of backend health for the life of the process, fed by the
+	// health API and restored from its state file.
+	backends := dhcplb.NewBackendState()
+	healthMetrics := dhcplb.NewHealthMetrics(registry, resolvedRelayID(), *version, backends)
 	store, err := newOverrideStore(ctx, registry)
 	if err != nil {
 		// Refusing to start beats coming up with no rules and no backends, which
@@ -115,6 +133,10 @@ func main() {
 	}
 	selection := dhcplb.NewSelectionMetrics(registry, resolvedRelayID(), *version)
 	serveMetrics(registry)
+	status := dhcplb.NewStatusView(*version, backends)
+	if err := serveHealth(backends, healthMetrics, status, registry); err != nil {
+		glog.Exitf("Failed to start the backend health API: %s", err)
+	}
 
 	provider := NewDefaultConfigProvider()
 	if store != nil {
@@ -127,7 +149,7 @@ func main() {
 	if err != nil {
 		glog.Exitf("Failed to load config: %s", err)
 	}
-	applyRuntimeState(config, store, selection)
+	applyRuntimeState(config, store, selection, backends, status)
 
 	// start watching config
 	configChan, err := dhcplb.WatchConfig(
@@ -152,7 +174,7 @@ func main() {
 			// source back to whatever the JSON held and drops the metrics handle.
 			// Re-attaching both keeps dynamic rules and counters in effect across
 			// a config reload.
-			applyRuntimeState(config, store, selection)
+			applyRuntimeState(config, store, selection, backends, status)
 			server.SetConfig(config)
 		}
 	}()
@@ -197,17 +219,23 @@ func newOverrideStore(
 }
 
 // applyRuntimeState points a freshly loaded Config at the live override source
-// and the selection counters. A reload rebuilds Config from the files, which
-// resets both back to their zero values; re-attaching here keeps dynamic rules
-// and metrics in effect across a reload.
+// and the selection counters and backend health. A reload rebuilds Config from
+// the files, which resets them back to their zero values; re-attaching here
+// keeps dynamic rules, metrics and backend health in effect across a reload.
+// The finished Config is then handed to status (if not nil), so the backend
+// status follows the initial load and every reload.
 func applyRuntimeState(
 	config *dhcplb.Config, store *pgstore.Store, selection *dhcplb.SelectionMetrics,
+	backends *dhcplb.BackendState, status *dhcplb.StatusView,
 ) {
 	config.Selection = selection
-	if store == nil {
-		return
+	config.Backends = backends
+	if store != nil {
+		config.SubnetOverrides = store.OverrideView()
 	}
-	config.SubnetOverrides = store.OverrideView()
+	if status != nil {
+		status.Set(config)
+	}
 }
 
 // resolvedRelayID returns the configured relay identity, falling back to the
@@ -266,4 +294,55 @@ func serveMetrics(registry *prometheus.Registry) {
 			glog.Errorf("Metrics server stopped: %s", err)
 		}
 	}()
+}
+
+// serveHealth starts the backend health API when -health-addr is set. It binds
+// before returning, so a bad address stops startup rather than failing quietly
+// in the background; it refuses to serve without a token or a state file, and
+// loads the saved state before binding. The same listener serves status as
+// token-free GET /v1/status, and reg (if not nil) gets the status gauges.
+func serveHealth(
+	backends *dhcplb.BackendState, m *dhcplb.HealthMetrics, status *dhcplb.StatusView,
+	reg prometheus.Registerer,
+) error {
+	if *healthAddr == "" {
+		return nil
+	}
+	if *version != 4 {
+		return fmt.Errorf("-health-addr is DHCPv4-only")
+	}
+	token := os.Getenv(*healthTokenEnv)
+	if token == "" {
+		return fmt.Errorf("-health-addr is set but %s is empty; refusing to serve "+
+			"the health API without a token", *healthTokenEnv)
+	}
+	if *healthStateFile == "" {
+		return fmt.Errorf("-health-addr is set but -health-state-file is not; the " +
+			"sidecar reports only on a flip, so marks lost in a restart would not come back")
+	}
+	// Saved marks go in before the listener accepts, and serveHealth runs
+	// before the DHCP server starts, so nothing is served on a blank view.
+	file := dhcplb.NewHealthStateFile(*healthStateFile, m)
+	file.Load(backends)
+	if err := file.CheckWritable(); err != nil {
+		return fmt.Errorf("-health-state-file %s cannot be written: %w", *healthStateFile, err)
+	}
+	ln, err := net.Listen("tcp", *healthAddr)
+	if err != nil {
+		return fmt.Errorf("binding %s: %w", *healthAddr, err)
+	}
+	if reg != nil {
+		dhcplb.NewBackendStatusMetrics(reg, resolvedRelayID(), *version, status)
+	}
+	server := &http.Server{
+		Handler:           dhcplb.NewHealthHandler(backends, *version, token, m, file, status),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	go func() {
+		glog.Infof("Serving the backend health API on %s", ln.Addr())
+		if err := server.Serve(ln); err != nil {
+			glog.Errorf("Backend health API stopped: %s", err)
+		}
+	}()
+	return nil
 }

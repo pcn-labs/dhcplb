@@ -58,14 +58,43 @@ func (s *sourcer) GetServersFromTier(tier string) ([]*dhcplb.DHCPServer, error) 
 	if snap == nil {
 		return nil, fmt.Errorf("no override snapshot loaded yet")
 	}
-	servers, ok := snap.Tiers[tier]
+	info, err := tierInfo(snap, tier)
+	if err != nil {
+		return nil, err
+	}
+	return info.Servers, nil
+}
+
+// GetTier returns a tier's live members and mode from one snapshot, so the two
+// cannot disagree across a rebuild. Errors match GetServersFromTier.
+func (s *sourcer) GetTier(tier string) (dhcplb.TierInfo, error) {
+	snap := s.current()
+	if snap == nil {
+		return dhcplb.TierInfo{}, fmt.Errorf("no override snapshot loaded yet")
+	}
+	return tierInfo(snap, tier)
+}
+
+// ListTiers returns every live tier in the published snapshot, empty ones
+// included, so the backend status can see the whole membership. Implements
+// dhcplb.TierLister.
+func (s *sourcer) ListTiers() (map[string]dhcplb.TierInfo, error) {
+	snap := s.current()
+	if snap == nil {
+		return nil, fmt.Errorf("no override snapshot loaded yet")
+	}
+	return snap.Tiers, nil
+}
+
+func tierInfo(snap *Snapshot, tier string) (dhcplb.TierInfo, error) {
+	info, ok := snap.Tiers[tier]
 	if !ok {
-		return nil, fmt.Errorf("tier %q not found", tier)
+		return dhcplb.TierInfo{}, fmt.Errorf("tier %q not found", tier)
 	}
-	if len(servers) == 0 {
-		return nil, fmt.Errorf("tier %q has no live members", tier)
+	if len(info.Servers) == 0 {
+		return dhcplb.TierInfo{}, fmt.Errorf("tier %q has no live members", tier)
 	}
-	return servers, nil
+	return info, nil
 }
 
 // overrideView is the request path's read handle on the subnet override table.

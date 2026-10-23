@@ -63,6 +63,7 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 // SetConfig updates the server config
 func (s *Server) SetConfig(config *Config) {
 	glog.Infof("Updating server config")
+	attachRuntime(config.Algorithm, config.Backends, config.Selection)
 	// update server list because Algorithm instance was recreated
 	if err := config.Algorithm.UpdateStableServerList(s.stableServers); err != nil {
 		glog.Errorf("Failed to carry the stable server list into the new config: %s", err)
@@ -109,6 +110,7 @@ func NewServer(
 		config:        config,
 		listenMetrics: listenMetrics,
 	}
+	attachRuntime(config.Algorithm, config.Backends, config.Selection)
 	for _, addr := range config.Addrs {
 		conn, err := listenFreebind(ctx, addr)
 		if err != nil {

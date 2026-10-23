@@ -251,7 +251,7 @@ const serverQuery = `
 	 WHERE family = $1` + keysetTail
 
 const tierQuery = `
-	SELECT id, name, family, version, deleted_at IS NOT NULL
+	SELECT id, name, family, mode, all_down, version, deleted_at IS NOT NULL
 	  FROM dhcplb_tier
 	 WHERE family = $1` + keysetTail
 
@@ -307,7 +307,7 @@ func scanServer(rows pgx.Rows) (versionedServer, error) {
 
 func scanTier(rows pgx.Rows) (versionedTier, error) {
 	var out versionedTier
-	if err := rows.Scan(&out.ID, &out.Name, &out.Family,
+	if err := rows.Scan(&out.ID, &out.Name, &out.Family, &out.Mode, &out.AllDown,
 		&out.version, &out.Deleted); err != nil {
 		return versionedTier{}, err
 	}

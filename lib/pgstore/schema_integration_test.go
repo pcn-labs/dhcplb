@@ -263,3 +263,64 @@ func TestSchemaVersionCheckAgainstRealDatabase(t *testing.T) {
 	err = checkSchemaVersion(ctx, r)
 	require.ErrorIs(t, err, errSchemaUnusable)
 }
+
+func TestSchemaTierMode(t *testing.T) {
+	pool := testPool(t)
+	ctx := testCtx(t)
+
+	t.Run("default is balance", func(t *testing.T) {
+		id := insertTier(t, pool, "plain", 4)
+		var mode string
+		require.NoError(t, pool.QueryRow(ctx, `SELECT mode FROM dhcplb_tier WHERE id = $1`, id).Scan(&mode))
+		require.Equal(t, "balance", mode)
+	})
+
+	t.Run("fanout is v4 only", func(t *testing.T) {
+		_, err := pool.Exec(ctx, `INSERT INTO dhcplb_tier (name, family, mode) VALUES ('isc6', 6, 'fanout')`)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "dhcplb_tier_fanout_v4")
+	})
+
+	t.Run("unknown mode", func(t *testing.T) {
+		_, err := pool.Exec(ctx, `INSERT INTO dhcplb_tier (name, family, mode) VALUES ('odd', 4, 'random')`)
+		require.Error(t, err)
+	})
+
+	t.Run("a mode change bumps the version", func(t *testing.T) {
+		id := insertTierMode(t, pool, "isc", 4, "balance")
+		before := currentVersion(t, pool)
+		_, err := pool.Exec(ctx, `UPDATE dhcplb_tier SET mode = 'fanout' WHERE id = $1`, id)
+		require.NoError(t, err)
+		var version int64
+		require.NoError(t, pool.QueryRow(ctx, `SELECT version FROM dhcplb_tier WHERE id = $1`, id).Scan(&version))
+		require.Greater(t, version, before)
+	})
+}
+
+func TestSchemaTierAllDown(t *testing.T) {
+	pool := testPool(t)
+	ctx := testCtx(t)
+
+	id := insertTier(t, pool, "plain2", 4)
+	var policy string
+	require.NoError(t, pool.QueryRow(ctx, `SELECT all_down FROM dhcplb_tier WHERE id = $1`, id).Scan(&policy))
+	require.Equal(t, "open", policy)
+
+	_, err := pool.Exec(ctx, `INSERT INTO dhcplb_tier (name, family, all_down) VALUES ('odd2', 4, 'sideways')`)
+	require.Error(t, err)
+}
+
+// A database provisioned before the column existed gets it when the schema is
+// re-applied, so "migrate the database, then roll the relays" works.
+func TestSchemaAddsAllDownToExistingTable(t *testing.T) {
+	pool := testPool(t)
+	ctx := testCtx(t)
+	_, err := pool.Exec(ctx, `ALTER TABLE dhcplb_tier DROP COLUMN all_down`)
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, SchemaSQL)
+	require.NoError(t, err)
+	id := insertTier(t, pool, "readded", 4)
+	var policy string
+	require.NoError(t, pool.QueryRow(ctx, `SELECT all_down FROM dhcplb_tier WHERE id = $1`, id).Scan(&policy))
+	require.Equal(t, "open", policy)
+}

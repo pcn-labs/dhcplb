@@ -22,6 +22,39 @@ func TestSelectionMetricsNilIsInert(t *testing.T) {
 	var m *SelectionMetrics
 	m.observeStage(stageCIDR)
 	m.observeIgnored(cidrMalformed)
+	m.observeServerID(serverIDNamed)
+	m.observeFanOut()
+	m.observeAllDown("pool", "stable", AllDownOpen)
+}
+
+func TestSelectionMetricsCountsServerIDAndFanOut(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	m := NewSelectionMetrics(reg, "relay1", 4)
+
+	m.observeServerID(serverIDNamed)
+	m.observeServerID(serverIDNamed)
+	m.observeServerID(serverIDUnknown)
+	m.observeServerID(serverIDDown)
+	m.observeFanOut()
+
+	if got := testutil.ToFloat64(m.serverID.WithLabelValues(serverIDNamed)); got != 2 {
+		t.Fatalf("named count = %v, want 2", got)
+	}
+	if got := testutil.ToFloat64(m.serverID.WithLabelValues(serverIDUnknown)); got != 1 {
+		t.Fatalf("unknown count = %v, want 1", got)
+	}
+	if got := testutil.ToFloat64(m.serverID.WithLabelValues(serverIDDown)); got != 1 {
+		t.Fatalf("down count = %v, want 1", got)
+	}
+	if got := testutil.ToFloat64(m.fanout); got != 1 {
+		t.Fatalf("fanout count = %v, want 1", got)
+	}
+	body := metricNames(t, reg)
+	for _, want := range []string{"dhcplb_selection_server_id_total", "dhcplb_selection_fanout_total"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("%s not registered:\n%s", want, body)
+		}
+	}
 }
 
 func TestSelectionMetricsCountsStages(t *testing.T) {

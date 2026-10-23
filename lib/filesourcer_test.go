@@ -58,6 +58,33 @@ func TestFileSourcerCloseWithRCPath(t *testing.T) {
 	require.NoError(t, fs.Close())
 }
 
+// The backend status (GET /v1/status and its gauges) reads the pools while the
+// fsnotify goroutine rewrites them. Run under -race: an unlocked getter is a
+// data race, and a torn slice read in a scrape would crash the relay.
+func TestFileSourcerGettersAreSafeDuringReload(t *testing.T) {
+	dir := t.TempDir()
+	stable := writeHosts(t, dir, "stable.txt", "10.0.0.1\n")
+	rc := writeHosts(t, dir, "rc.txt", "10.0.0.9\n")
+	fs, err := NewFileSourcer(stable, rc, 4)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, fs.Close()) })
+
+	view := NewStatusView(4, NewBackendState())
+	view.Set(&Config{HostSourcer: fs})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 200; i++ {
+			_, _ = view.Status()
+		}
+	}()
+	for i := 0; i < 50; i++ {
+		require.NoError(t, os.WriteFile(stable, []byte("10.0.0.1\n10.0.0.2\n"), 0o600))
+		require.NoError(t, os.WriteFile(rc, []byte("10.0.0.9\n"), 0o600))
+	}
+	<-done
+}
+
 func TestFileSourcerV6DefaultPort(t *testing.T) {
 	dir := t.TempDir()
 	stable := writeHosts(t, dir, "hosts6.txt", "2001:db8::1\n")

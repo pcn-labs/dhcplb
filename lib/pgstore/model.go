@@ -22,6 +22,13 @@ const (
 	PoolRC     = "rc"
 )
 
+// Tier modes. A balance tier sends each packet to one member; a fan-out tier
+// sends it to every member (v4 only, enforced by the schema).
+const (
+	TierModeBalance = "balance"
+	TierModeFanOut  = "fanout"
+)
+
 // expirationLayout matches the format the request path parses override
 // expirations with, so a timestamp read from the database can be handed to the
 // existing per-request expiry check unchanged.
@@ -42,6 +49,8 @@ type Tier struct {
 	ID      int64
 	Name    string
 	Family  int
+	Mode    string // TierModeBalance or TierModeFanOut
+	AllDown string // open (or empty), closed or fallthrough
 	Deleted bool
 }
 
@@ -91,8 +100,8 @@ type Snapshot struct {
 	// Stable and RC are the general load-balancing pools.
 	Stable []*dhcplb.DHCPServer
 	RC     []*dhcplb.DHCPServer
-	// Tiers maps a tier name to its live members.
-	Tiers map[string][]*dhcplb.DHCPServer
+	// Tiers maps a tier name to its live members and mode.
+	Tiers map[string]dhcplb.TierInfo
 	// Version is the change version this snapshot was built from.
 	Version int64
 	// Rejected counts rows that could not be loaded, for reporting.

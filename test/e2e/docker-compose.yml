@@ -3,12 +3,12 @@ name: dhcplb-e2e
 # End-to-end routing test for dhcplb's MAC / subnet overrides.
 #
 # Topology (all on a fixed bridge so overrides can reference static IPs):
-#   runner  172.28.0.20  crafts DISCOVERs, sends to dhcplb, checks results
-#   dhcplb  172.28.0.10  v4 relay under test
-#   backend1 172.28.0.11 MAC-override + expired-/26 target
-#   backend2 172.28.0.12 subnet 10.1.2.0/25 target
-#   backend3 172.28.0.13 subnet 10.0.0.0/8 target
-#   backend-lb 172.28.0.14 load-balanced default (hosts-v4.txt)
+#   runner  172.29.0.20  crafts DISCOVERs, sends to dhcplb, checks results
+#   dhcplb  172.29.0.10  v4 relay under test
+#   backend1 172.29.0.11 MAC-override + expired-/26 target
+#   backend2 172.29.0.12 subnet 10.1.2.0/25 target
+#   backend3 172.29.0.13 subnet 10.0.0.0/8 target
+#   backend-lb 172.29.0.14 load-balanced default (hosts-v4.txt)
 #
 # Backends record every packet they receive to the shared /data volume;
 # the runner reads it and asserts each packet reached the expected backend.
@@ -30,7 +30,7 @@ services:
       BACKEND_NAME: backend1
     networks:
       dhcpnet:
-        ipv4_address: 172.28.0.11
+        ipv4_address: 172.29.0.11
 
   backend2:
     <<: *backend
@@ -38,7 +38,7 @@ services:
       BACKEND_NAME: backend2
     networks:
       dhcpnet:
-        ipv4_address: 172.28.0.12
+        ipv4_address: 172.29.0.12
 
   backend3:
     <<: *backend
@@ -46,7 +46,7 @@ services:
       BACKEND_NAME: backend3
     networks:
       dhcpnet:
-        ipv4_address: 172.28.0.13
+        ipv4_address: 172.29.0.13
 
   backend-lb:
     <<: *backend
@@ -54,7 +54,7 @@ services:
       BACKEND_NAME: backend-lb
     networks:
       dhcpnet:
-        ipv4_address: 172.28.0.14
+        ipv4_address: 172.29.0.14
 
   dhcplb:
     build:
@@ -75,7 +75,7 @@ services:
       - backend-lb
     networks:
       dhcpnet:
-        ipv4_address: 172.28.0.10
+        ipv4_address: 172.29.0.10
 
   runner:
     build:
@@ -84,14 +84,14 @@ services:
       args:
         PKG: runner
     environment:
-      DHCPLB_ADDR: 172.28.0.10:67
+      DHCPLB_ADDR: 172.29.0.10:67
     volumes:
       - data:/data
     depends_on:
       - dhcplb
     networks:
       dhcpnet:
-        ipv4_address: 172.28.0.20
+        ipv4_address: 172.29.0.20
 
 volumes:
   data:
@@ -100,4 +100,4 @@ networks:
   dhcpnet:
     ipam:
       config:
-        - subnet: 172.28.0.0/16
+        - subnet: 172.29.0.0/16

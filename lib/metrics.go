@@ -21,6 +21,14 @@ const (
 	stageBalance = "balance"
 )
 
+// Results for a packet carrying option 54 (server identifier). A packet without
+// it is not counted: that is most traffic, and it says nothing.
+const (
+	serverIDNamed   = "named"   // sent to the backend it names
+	serverIDUnknown = "unknown" // names no candidate backend, so hashed
+	serverIDDown    = "down"    // names a backend marked down, so hashed
+)
+
 // SelectionMetrics records how packets reached a backend.
 //
 // The load-bearing one is opt118: a relay can announce a subnet, find no exact
@@ -29,8 +37,11 @@ const (
 // invisible without a counter. A rising no_exact_rule against a flat cidr means
 // the override table has drifted from what the relay estate is announcing.
 type SelectionMetrics struct {
-	stage  *prometheus.CounterVec
-	opt118 *prometheus.CounterVec
+	stage    *prometheus.CounterVec
+	opt118   *prometheus.CounterVec
+	serverID *prometheus.CounterVec
+	fanout   prometheus.Counter
+	allDown  *prometheus.CounterVec
 }
 
 // NewSelectionMetrics registers the selection counters. Series are labelled with
@@ -57,9 +68,30 @@ func NewSelectionMetrics(
 				"no_exact_rule (no live rule for the announced prefix).",
 			ConstLabels: labels,
 		}, []string{"reason"}),
+		serverID: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "dhcplb_selection_server_id_total",
+			Help: "DHCPv4 packets carrying option 54 (server identifier), by " +
+				"result: named (sent to the backend it names), unknown (names no " +
+				"candidate backend, e.g. a relay using RFC 5107 server-id-override, " +
+				"so hashed), or down (names a backend marked down, so hashed; the " +
+				"receiving Kea will drop it).",
+			ConstLabels: labels,
+		}, []string{"result"}),
+		fanout: prometheus.NewCounter(prometheus.CounterOpts{
+			Name:        "dhcplb_selection_fanout_total",
+			Help:        "Packets routed to a fan-out tier, counted once per packet however many members it was sent to.",
+			ConstLabels: labels,
+		}),
+		allDown: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "dhcplb_selection_all_down_total",
+			Help: "Packets that met a group whose every member is marked down, by kind " +
+				"(pool or tier), name (stable, rc, or the tier name) and action (the " +
+				"group's all-down policy: open, closed or fallthrough).",
+			ConstLabels: labels,
+		}, []string{"kind", "name", "action"}),
 	}
 	if reg != nil {
-		reg.MustRegister(m.stage, m.opt118)
+		reg.MustRegister(m.stage, m.opt118, m.serverID, m.fanout, m.allDown)
 	}
 	return m
 }
@@ -82,4 +114,28 @@ func (m *SelectionMetrics) observeIgnored(reason cidrReason) {
 		return
 	}
 	m.opt118.WithLabelValues(string(reason)).Inc()
+}
+
+// observeServerID counts how a packet's option 54 was used.
+func (m *SelectionMetrics) observeServerID(result string) {
+	if m == nil {
+		return
+	}
+	m.serverID.WithLabelValues(result).Inc()
+}
+
+// observeAllDown counts one packet that met an all-marked-down group.
+func (m *SelectionMetrics) observeAllDown(kind, name string, action AllDownPolicy) {
+	if m == nil {
+		return
+	}
+	m.allDown.WithLabelValues(kind, name, string(action)).Inc()
+}
+
+// observeFanOut counts one packet routed to a fan-out tier.
+func (m *SelectionMetrics) observeFanOut() {
+	if m == nil {
+		return
+	}
+	m.fanout.Inc()
 }

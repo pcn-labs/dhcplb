@@ -175,3 +175,140 @@ func TestReplyLeavesFromTheArrivingSocket(t *testing.T) {
 		assert.Equal(t, target.LocalAddr().String(), from.String())
 	}
 }
+
+func listenBackend(t *testing.T, ip string) *net.UDPConn {
+	t.Helper()
+	c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP(ip)})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = c.Close() })
+	return c
+}
+
+func backendFor(c *net.UDPConn) *DHCPServer {
+	a := c.LocalAddr().(*net.UDPAddr)
+	return NewDHCPServer(a.IP.String(), a.IP, a.Port)
+}
+
+func readV4(t *testing.T, c *net.UDPConn, wait time.Duration) (*dhcpv4.DHCPv4, error) {
+	t.Helper()
+	buf := make([]byte, 1500)
+	require.NoError(t, c.SetReadDeadline(time.Now().Add(wait)))
+	n, _, err := c.ReadFromUDP(buf)
+	if err != nil {
+		return nil, err
+	}
+	return dhcpv4.FromBytes(buf[:n])
+}
+
+// fanOutServer is a relay whose MAC override sends to a fan-out tier of a and b.
+func fanOutServer(t *testing.T, a, b *net.UDPConn, mac net.HardwareAddr, rate int) *Server {
+	t.Helper()
+	cfg := testConfig(udp("127.0.0.2:0"))
+	cfg.Rate = rate
+	cfg.HostSourcer = &fakeTierSourcer{tiers: map[string]TierInfo{
+		"fan": {Servers: []*DHCPServer{backendFor(a), backendFor(b)}, FanOut: true},
+	}}
+	cfg.Overrides = map[string]Override{mac.String(): {Tier: "fan"}}
+	s, err := NewServer(context.Background(), cfg, false, nil, nil)
+	require.NoError(t, err)
+	t.Cleanup(s.closeListeners)
+	return s
+}
+
+func discoverFrom(t *testing.T, mac net.HardwareAddr) *dhcpv4.DHCPv4 {
+	t.Helper()
+	req, err := dhcpv4.NewDiscovery(mac)
+	require.NoError(t, err)
+	req.GatewayIPAddr = net.IPv4(192, 0, 2, 1)
+	return req
+}
+
+func TestRelayFansOutToEveryMember(t *testing.T) {
+	a, b := listenBackend(t, "127.0.0.5"), listenBackend(t, "127.0.0.6")
+	mac := net.HardwareAddr{2, 0, 0, 0, 0, 0x10}
+	s := fanOutServer(t, a, b, mac, 16)
+	req := discoverFrom(t, mac)
+	s.handleRawPacketV4(context.Background(), s.conns[0], req.ToBytes(), udp("192.0.2.1:67"))
+
+	for _, c := range []*net.UDPConn{a, b} {
+		got, err := readV4(t, c, 2*time.Second)
+		require.NoError(t, err)
+		assert.Equal(t, req.TransactionID, got.TransactionID)
+		assert.Equal(t, uint8(1), got.HopCount, "hop count is incremented once, not per destination")
+	}
+}
+
+// Each destination is throttled by its own address: one member over its rate
+// must not stop the send to the other.
+func TestRelayFanOutSurvivesThrottledMember(t *testing.T) {
+	a, b := listenBackend(t, "127.0.0.5"), listenBackend(t, "127.0.0.6")
+	mac := net.HardwareAddr{2, 0, 0, 0, 0, 0x11}
+	s := fanOutServer(t, a, b, mac, 1)
+	ok, _ := s.throttle.OK(backendFor(a).Address.String()) // spends a's only token
+	require.True(t, ok)
+
+	req := discoverFrom(t, mac)
+	s.handleRawPacketV4(context.Background(), s.conns[0], req.ToBytes(), udp("192.0.2.1:67"))
+
+	got, err := readV4(t, b, 2*time.Second)
+	require.NoError(t, err)
+	assert.Equal(t, req.TransactionID, got.TransactionID)
+	_, err = readV4(t, a, 200*time.Millisecond)
+	assert.Error(t, err, "the throttled member should not have received the packet")
+}
+
+// Start and every reload must hand the config's backend state to the algorithm;
+// a reload builds a new algorithm, and main attaches the same state to every
+// config, so a down mark survives the reload.
+func TestServerAttachesBackendStateOnStartAndReload(t *testing.T) {
+	state := NewBackendState()
+	first := new(rendezvous)
+	cfg := testConfig(udp("127.0.0.1:0"))
+	cfg.Algorithm = first
+	cfg.Backends = state
+	cfg.Selection = NewSelectionMetrics(prometheus.NewRegistry(), "r", 4)
+	s, err := NewServer(context.Background(), cfg, true, nil, nil)
+	require.NoError(t, err)
+	defer s.closeListeners()
+	assert.Same(t, state, first.backends)
+	assert.Same(t, cfg.Selection, first.metrics)
+
+	dead := testBackend("10.0.0.9", 67)
+	markDown(state, dead)
+
+	second := new(rendezvous)
+	next := testConfig(s.bound[0])
+	next.Algorithm = second
+	next.Backends = state
+	s.SetConfig(next)
+	assert.Same(t, state, second.backends)
+	assert.False(t, second.backends.Up(dead))
+}
+
+// End to end through the relay path: a REQUEST naming backend B reaches B for
+// every transaction, and never the other backend.
+func TestRelayRoutesRequestToTheNamedBackend(t *testing.T) {
+	a, b := listenBackend(t, "127.0.0.5"), listenBackend(t, "127.0.0.6")
+	algo := new(rendezvous)
+	cfg := testConfig(udp("127.0.0.2:0"))
+	cfg.Algorithm = algo
+	s, err := NewServer(context.Background(), cfg, false, nil, nil)
+	require.NoError(t, err)
+	defer s.closeListeners()
+	require.NoError(t, algo.UpdateStableServerList([]*DHCPServer{backendFor(a), backendFor(b)}))
+
+	for i := 0; i < 8; i++ {
+		req, err := dhcpv4.NewDiscovery(net.HardwareAddr{2, 0, 0, 0, 0, byte(i)})
+		require.NoError(t, err)
+		req.UpdateOption(dhcpv4.OptMessageType(dhcpv4.MessageTypeRequest))
+		req.UpdateOption(dhcpv4.OptServerIdentifier(net.IPv4(127, 0, 0, 6)))
+		req.GatewayIPAddr = net.IPv4(192, 0, 2, 1)
+		s.handleRawPacketV4(context.Background(), s.conns[0], req.ToBytes(), udp("192.0.2.1:67"))
+
+		got, err := readV4(t, b, 2*time.Second)
+		require.NoError(t, err)
+		assert.Equal(t, req.TransactionID, got.TransactionID)
+	}
+	_, err = readV4(t, a, 200*time.Millisecond)
+	assert.Error(t, err, "backend A received a packet naming B")
+}

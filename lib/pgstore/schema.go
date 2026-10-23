@@ -29,7 +29,7 @@ import _ "embed"
 // The relay refuses to start against a database recording a lower version, since
 // it would be querying columns that may not exist. A higher version is accepted,
 // so the supported upgrade order is "migrate the database, then roll the relays".
-const SchemaVersion = 1
+const SchemaVersion = 3
 
 // SchemaSQL is the canonical DDL for the override tables, embedded so a deployed
 // binary can emit it without a repository checkout. It is idempotent, so applying

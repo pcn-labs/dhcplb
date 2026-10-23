@@ -190,3 +190,28 @@ func TestNewSnapFileSkipsRulesWithoutPrefix(t *testing.T) {
 	s := newSnapFile(4, 1, 0, Delta{Rules: []Rule{{ID: 1, Prefix: nil, Host: "10.0.0.1"}}})
 	require.Empty(t, s.Rules)
 }
+
+func TestSnapshotRoundTripsTierMode(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "snap.json")
+	d := sampleDelta(t)
+	d.Tiers[0].Mode = TierModeFanOut
+	d.Tiers[0].AllDown = "fallthrough"
+	require.NoError(t, writeSnapshot(path, newSnapFile(4, 42, 7, d)))
+
+	out, err := loadSnapshot(path, 4)
+	require.NoError(t, err)
+	got, err := out.delta()
+	require.NoError(t, err)
+	require.Equal(t, TierModeFanOut, got.Tiers[0].Mode)
+	require.Equal(t, "fallthrough", got.Tiers[0].AllDown)
+}
+
+// No production snapshots exist, so a format-1 file is simply absent.
+func TestFormatOneSnapshotIsAbsent(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "snap.json")
+	body, err := json.Marshal(snapFile{FormatVersion: 1, Cursor: 5, Family: 4})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(path, body, 0o600))
+	_, err = loadSnapshot(path, 4)
+	require.ErrorIs(t, err, errNoSnapshot)
+}

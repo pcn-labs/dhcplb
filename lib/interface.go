@@ -27,6 +27,14 @@ type DHCPMessage struct {
 	// with the option 1 mask. It is set only for relayed DHCPv4 packets and is
 	// nil everywhere else, including the whole v6 path.
 	SubnetCIDR *net.IPNet
+	// ServerID is option 54 (server identifier) as the client sent it: the
+	// backend whose offer a REQUEST accepts, or the one a DECLINE is for. Nil
+	// when absent, and always nil on the v6 path.
+	ServerID net.IP
+	// allDownCounted is set once this packet has been counted against an
+	// all-marked-down group, so a packet that meets one at several selection
+	// stages is counted once.
+	allDownCounted bool
 }
 
 // DHCPBalancingAlgorithm defines an interface for load balancing algorithms.
@@ -50,6 +58,25 @@ type DHCPServerSourcer interface {
 	GetStableServers() ([]*DHCPServer, error)
 	GetRCServers() ([]*DHCPServer, error)
 	GetServersFromTier(tier string) ([]*DHCPServer, error)
+}
+
+// TierInfo is a tier's live members and how a packet routed to it is sent.
+type TierInfo struct {
+	Servers []*DHCPServer
+	// FanOut sends every packet to every member instead of choosing one. It
+	// exists to front a DHCP failover pair, whose peers decide between
+	// themselves who answers.
+	FanOut bool
+	// AllDown is what to do when every member is marked down. Empty means
+	// open. Ignored for a fan-out tier, and under any algorithm other than
+	// rendezvous, which alone consults health.
+	AllDown AllDownPolicy
+}
+
+// TierSourcer is implemented by sourcers that can report a tier's members and
+// mode from one consistent view. Sourcers without it always balance.
+type TierSourcer interface {
+	GetTier(tier string) (TierInfo, error)
 }
 
 // Handler is an interface used while serving DHCP requests.

@@ -8,13 +8,14 @@ name: dhcplb-e2e-pg
 # running relay and takes effect, with no restart and no file edits.
 #
 # Topology (fixed IPs so seeded rows can reference them):
-#   pgrunner   172.28.0.20  drives packets, mutates the database, asserts routing
-#   dhcplb     172.28.0.10  relay under test, host_sourcer "pg:"
-#   postgres   172.28.0.15  seeded with schema + rows
-#   backend1   172.28.0.11  tier t1  (expired /26 target)
-#   backend2   172.28.0.12  tier t2  (10.1.2.0/25 target)
-#   backend3   172.28.0.13  tier t3  (10.0.0.0/8 target)
-#   backend-lb 172.28.0.14  stable pool (load-balanced default)
+#   pgrunner   172.29.0.20  drives packets, mutates the database, asserts routing
+#   dhcplb     172.29.0.10  relay under test, host_sourcer "pg:"
+#   postgres   172.29.0.15  seeded with schema + rows
+#   backend1   172.29.0.11  tier t1  (expired /26 target)
+#   backend2   172.29.0.12  tier t2  (10.1.2.0/25 target)
+#   backend3   172.29.0.13  tier t3  (10.0.0.0/8 target)
+#   backend-lb 172.29.0.14  stable pool (load-balanced default)
+#   backend1/backend2 are also in tiers fan (fanout), sw and hc
 
 x-backend: &backend
   build:
@@ -37,13 +38,16 @@ services:
       - ../../lib/pgstore/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
       - ./pg-seed.sql:/docker-entrypoint-initdb.d/02-seed.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d dhcplb"]
+      # Over TCP on purpose: during the image's init phase the temporary server
+      # answers on the Unix socket only, so a socket check reports ready while
+      # the relay still cannot connect.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d dhcplb"]
       interval: 1s
       timeout: 3s
       retries: 30
     networks:
       dhcpnet:
-        ipv4_address: 172.28.0.15
+        ipv4_address: 172.29.0.15
 
   backend1:
     <<: *backend
@@ -51,7 +55,7 @@ services:
       BACKEND_NAME: backend1
     networks:
       dhcpnet:
-        ipv4_address: 172.28.0.11
+        ipv4_address: 172.29.0.11
 
   backend2:
     <<: *backend
@@ -59,7 +63,7 @@ services:
       BACKEND_NAME: backend2
     networks:
       dhcpnet:
-        ipv4_address: 172.28.0.12
+        ipv4_address: 172.29.0.12
 
   backend3:
     <<: *backend
@@ -67,7 +71,7 @@ services:
       BACKEND_NAME: backend3
     networks:
       dhcpnet:
-        ipv4_address: 172.28.0.13
+        ipv4_address: 172.29.0.13
 
   backend-lb:
     <<: *backend
@@ -75,7 +79,7 @@ services:
       BACKEND_NAME: backend-lb
     networks:
       dhcpnet:
-        ipv4_address: 172.28.0.14
+        ipv4_address: 172.29.0.14
 
   dhcplb:
     build:
@@ -91,9 +95,12 @@ services:
       - "-pg-snapshot=/tmp/dhcplb-overrides.json"
       - "-metrics-addr=:9100"
       - "-relay-id=e2e"
+      - "-health-addr=:9200"
+      - "-health-state-file=/tmp/dhcplb-health.json"
     environment:
       DHCPLB_PG_DSN: >-
-        postgres://postgres:e2e@172.28.0.15:5432/dhcplb?sslmode=disable
+        postgres://postgres:e2e@172.29.0.15:5432/dhcplb?sslmode=disable
+      DHCPLB_HEALTH_TOKEN: e2e-health-token
     volumes:
       - ./config-pg.json:/etc/dhcplb/config.json:ro
       - ./overrides-pg.json:/etc/dhcplb/overrides.json:ro
@@ -110,7 +117,7 @@ services:
         condition: service_started
     networks:
       dhcpnet:
-        ipv4_address: 172.28.0.10
+        ipv4_address: 172.29.0.10
 
   pgrunner:
     build:
@@ -119,10 +126,12 @@ services:
       args:
         PKG: pgrunner
     environment:
-      DHCPLB_ADDR: 172.28.0.10:67
-      DHCPLB_METRICS: http://172.28.0.10:9100/metrics
+      DHCPLB_ADDR: 172.29.0.10:67
+      DHCPLB_METRICS: http://172.29.0.10:9100/metrics
+      DHCPLB_HEALTH_URL: http://172.29.0.10:9200/v1/backends/health
+      DHCPLB_HEALTH_TOKEN: e2e-health-token
       DHCPLB_PG_DSN: >-
-        postgres://postgres:e2e@172.28.0.15:5432/dhcplb?sslmode=disable
+        postgres://postgres:e2e@172.29.0.15:5432/dhcplb?sslmode=disable
     volumes:
       - data:/data
     depends_on:
@@ -132,7 +141,7 @@ services:
         condition: service_started
     networks:
       dhcpnet:
-        ipv4_address: 172.28.0.20
+        ipv4_address: 172.29.0.20
 
 volumes:
   data:
@@ -141,4 +150,4 @@ networks:
   dhcpnet:
     ipam:
       config:
-        - subnet: 172.28.0.0/16
+        - subnet: 172.29.0.0/16

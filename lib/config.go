@@ -49,6 +49,10 @@ type Config struct {
 	// Selection counts how packets reached a backend. Nil disables counting, so
 	// a Config built without a registry works unchanged.
 	Selection *SelectionMetrics
+	// Backends is the process's one view of backend health. Like Selection it
+	// is re-attached to every reloaded Config, so a reload's fresh algorithm
+	// sees the same state. Nil reads every backend up.
+	Backends  *BackendState
 	Extras    interface{}
 	CacheSize int
 	CacheRate int
@@ -257,6 +261,8 @@ type configSpec struct {
 	PacketBufSize        int             `json:"packet_buf_size"`
 	HostSourcer          string          `json:"host_sourcer"`
 	RCRatio              uint32          `json:"rc_ratio"`
+	StableAllDown        string          `json:"stable_all_down"`
+	RCAllDown            string          `json:"rc_all_down"`
 	Extras               json.RawMessage `json:"extras"`
 	CacheSize            int             `json:"throttle_cache_size"`
 	CacheRate            int             `json:"throttle_cache_rate"`
@@ -298,9 +304,11 @@ func (c *configSpec) algorithm(provider ConfigProvider) (DHCPBalancingAlgorithm,
 	// Balancing algorithms coming with the dhcplb source code
 	modulo := new(modulo)
 	rr := new(roundRobin)
+	rv := new(rendezvous)
 	algorithms := map[string]DHCPBalancingAlgorithm{
 		modulo.Name(): modulo,
 		rr.Name():     rr,
+		rv.Name():     rv,
 	}
 	// load other non default algorithms from the ConfigProvider
 	providedAlgo, err := provider.NewDHCPBalancingAlgorithm(c.Version)
@@ -326,6 +334,28 @@ func (c *configSpec) algorithm(provider ConfigProvider) (DHCPBalancingAlgorithm,
 			c.AlgorithmName, supported)
 		return nil, fmt.Errorf(
 			"'%s' is not a supported balancing algorithm", c.AlgorithmName)
+	}
+	if c.Version == 6 && lb.Name() == rendezvousName {
+		return nil, fmt.Errorf("algorithm %q is DHCPv4-only: DHCPv6 Server ID "+
+			"routing is not implemented; use xid or rr in the v6 block", rendezvousName)
+	}
+	stableAllDown, err := ParseAllDownPolicy(c.StableAllDown)
+	if err != nil {
+		return nil, fmt.Errorf("stable_all_down: %w", err)
+	}
+	rcAllDown, err := ParseAllDownPolicy(c.RCAllDown)
+	if err != nil {
+		return nil, fmt.Errorf("rc_all_down: %w", err)
+	}
+	if stableAllDown == AllDownFallThrough || rcAllDown == AllDownFallThrough {
+		return nil, fmt.Errorf("all-down policy fallthrough is for tiers only: the " +
+			"stable and RC pools are the last selection stage")
+	}
+	if a, ok := lb.(allDownAware); ok {
+		a.setAllDown(stableAllDown, rcAllDown)
+	} else if stableAllDown != AllDownOpen || rcAllDown != AllDownOpen {
+		return nil, fmt.Errorf("stable_all_down and rc_all_down need algorithm %q, "+
+			"the only one that consults backend health", rendezvousName)
 	}
 	lb.SetRCRatio(c.RCRatio)
 	return lb, nil

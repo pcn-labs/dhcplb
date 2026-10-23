@@ -69,7 +69,7 @@ func TestSourcerEmptyTierErrors(t *testing.T) {
 	// Reach past the index, which would normally never publish an empty tier, to
 	// assert the sourcer defends itself anyway.
 	snap := &Snapshot{
-		Tiers: map[string][]*dhcplb.DHCPServer{"edge": {}},
+		Tiers: map[string]dhcplb.TierInfo{"edge": {}},
 		Rules: nil,
 	}
 	src := newSourcer(func() *Snapshot { return snap })
@@ -90,6 +90,29 @@ func TestSourcerBeforeFirstSnapshot(t *testing.T) {
 	require.Error(t, err)
 	_, err = src.GetServersFromTier("edge")
 	require.Error(t, err)
+	_, err = src.ListTiers()
+	require.Error(t, err)
+}
+
+// ListTiers is what the backend status enumerates tiers through: every live
+// tier with its members, and nothing for a tombstoned one.
+func TestSourcerListsLiveTiers(t *testing.T) {
+	snap := buildSnapshot(t, Delta{
+		Servers: []Server{{ID: 3, Host: "10.0.0.3", Family: 4}},
+		Tiers: []Tier{
+			{ID: 10, Name: "edge", Family: 4},
+			{ID: 11, Name: "gone", Family: 4, Deleted: true},
+		},
+		Members: []Member{{ID: 100, TierID: 10, ServerID: 3}},
+		Version: 1,
+	})
+	src := newSourcer(func() *Snapshot { return snap })
+
+	tiers, err := src.ListTiers()
+	require.NoError(t, err)
+	require.Contains(t, tiers, "edge")
+	require.Len(t, tiers["edge"].Servers, 1)
+	require.NotContains(t, tiers, "gone")
 }
 
 // The view must observe a republished snapshot without being rebuilt, which is
@@ -230,4 +253,26 @@ func TestMetricsRejectedCount(t *testing.T) {
 	})
 	m.observeApplied(snap, false, false)
 	require.Equal(t, 1.0, testutil.ToFloat64(m.rulesRejected))
+}
+
+func TestSourcerGetTier(t *testing.T) {
+	snap := buildSnapshot(t, Delta{
+		Servers: []Server{{ID: 1, Host: "10.0.0.1", Family: 4}, {ID: 2, Host: "10.0.0.2", Family: 4}},
+		Tiers:   []Tier{{ID: 10, Name: "isc", Family: 4, Mode: TierModeFanOut}, {ID: 11, Name: "empty", Family: 4}},
+		Members: []Member{{ID: 100, TierID: 10, ServerID: 1}, {ID: 101, TierID: 10, ServerID: 2}},
+		Version: 1,
+	})
+	src := newSourcer(func() *Snapshot { return snap })
+
+	info, err := src.GetTier("isc")
+	require.NoError(t, err)
+	require.True(t, info.FanOut)
+	require.Len(t, info.Servers, 2)
+
+	_, err = src.GetTier("missing")
+	require.ErrorContains(t, err, "not found")
+	_, err = src.GetTier("empty")
+	require.Error(t, err)
+
+	var _ dhcplb.TierSourcer = src
 }

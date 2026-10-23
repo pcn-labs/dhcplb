@@ -13,7 +13,7 @@ Configuration is provided to the program via a JSON file
     "port": 67, // port to listen on
     "packet_buf_size": 1024, // size of buffer to allocate for incoming packet
     "update_server_interval": 30, // how often to refresh server list (in seconds)
-    "algorithm": "xid", // balancing algorithm, supported are xid and rr (client hash and roundrobin)
+    "algorithm": "xid", // balancing algorithm: xid (client hash), rr (round robin) or rendezvous (v4 only, see "Backend selection")
     "host_sourcer": "file:hosts-v4.txt", // load DHCP server list from hosts-v4.txt
     "rc_ratio": 0, // what percentage of requests should go to RC servers
     "throttle_cache_size": 1024, // cache size for number of throttling objects for unique clients
@@ -254,6 +254,9 @@ overrides are disabled and `dhcplb` behaves exactly as it did before.
 | `-metrics-addr` | *(disabled)* | Address for the Prometheus endpoint |
 | `-relay-id` | hostname | Identity reported in metrics |
 | `-print-schema` | off | Print the schema SQL to stdout and exit; applies nothing |
+| `-health-addr` | *(disabled)* | Address for the backend health API (v4 only) |
+| `-health-token-env` | `DHCPLB_HEALTH_TOKEN` | Environment variable holding the health API token |
+| `-health-state-file` | *(required with -health-addr)* | Where the health API saves its state, so marks survive a restart |
 
 Under Patroni, use a multi-host DSN with `target_session_attrs=read-write` so
 primary discovery across a promotion is handled by the driver. A promotion costs
@@ -302,7 +305,10 @@ Five tables hold the state, plus `dhcplb_schema_version`:
 - `dhcplb_server` — backend inventory. `pool` is `stable`, `rc`, or NULL. **NULL
   means the server is reachable only through a tier**, not in the general
   load-balancing rotation — which is how you express special-purpose backends.
-- `dhcplb_tier` — named groups a subnet override can target.
+- `dhcplb_tier` — named groups a subnet override can target. `mode` is `balance`
+  (one member per packet, chosen by the algorithm) or `fanout` (every live member
+  gets every packet; v4 only, for fronting a DHCP failover pair). `all_down` is
+  its all-down policy (`open`, `closed` or `fallthrough`).
 - `dhcplb_tier_member` — which server is in which tier. Adding a subnet to a tier
   and removing it are one row each.
 - `dhcplb_subnet_override` — the rules: a `prefix` plus a `host` or a `tier_id`.
@@ -443,6 +449,115 @@ GRANT SELECT, INSERT, UPDATE ON
   TO dhcplb_api;
 GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO dhcplb_api;
 ```
+
+## Backend selection
+
+`"algorithm": "rendezvous"` (DHCPv4 only; refused in the `v6` block) is for
+identical backends sharing one lease database, where tying a client to one
+backend buys nothing. For every load-balanced choice -- the stable/RC pools and
+every balance-mode tier:
+
+1. A packet whose option 54 (server identifier) names a backend in the list
+   goes to that backend while it is up. This is how the REQUEST of a DORA reaches
+   the server that made the offer; Kea drops a server identifier that is not its
+   own.
+2. Anything else -- DISCOVER, INIT-REBOOT, REBIND, a broadcast RENEW -- goes to
+   the up backend scoring highest against the transaction ID
+   (highest-random-weight hashing). The choice does not depend on list order, so
+   every relay behind the VIP, and every rebuild, agrees; losing a backend moves
+   only the transactions it held.
+3. If every member of the group is marked down, the group's all-down policy
+   decides (below).
+
+`rc_ratio` still splits clients between the stable and RC pools by client, as
+with `xid`. A `fanout` tier bypasses all of this: every live member gets every
+packet, regardless of option 54 or health.
+
+### All-down policy
+
+When every member of a group is marked down, the group's policy decides:
+
+| Policy | Effect |
+|---|---|
+| `open` (default) | Ignore the marks for that group; choose one member per transaction as if nothing were marked |
+| `closed` | Drop the packet until a member is marked up |
+| `fallthrough` | Tiers only: skip the tier's rule and continue with the next selection stage |
+
+Set it per tier in `dhcplb_tier.all_down`, and for the general pools with
+`"stable_all_down"` and `"rc_all_down"` (`open` or `closed`) in each family's
+config block. Policies apply only with `"algorithm": "rendezvous"`; fan-out
+tiers ignore them.
+
+### Backend health
+
+A health-check sidecar beside each relay reports backends up or down through the
+relay's health API; between reports for one backend, the latest `observed_at`
+wins, and on equal times down wins. A backend nobody has reported on is up.
+**Nothing expires**: a verdict holds until a newer one replaces it, across
+restarts.
+
+Start the relay with `-health-addr` (bind it to a management address; the token
+travels in clear), `-health-state-file`, and the token in `DHCPLB_HEALTH_TOKEN`:
+
+```console
+$ curl -s -H "Authorization: Bearer $TOKEN" -X POST http://10.0.0.5:9200/v1/backends/health \
+    -d '{"reports": [{"address": "10.0.0.2", "port": 67, "state": "down",
+                      "observed_at": "2026-10-07T10:00:00Z"}]}'
+{"applied":1,"stale":0,"ignored":0}
+$ curl -s -H "Authorization: Bearer $TOKEN" http://10.0.0.5:9200/v1/backends/health
+```
+
+A batch with any invalid report is rejected whole with a 400. The state is saved
+to `-health-state-file` (atomically) whenever a POST flips a backend up or down,
+and loaded before the relay serves anything. A missing file is a first start; an
+unreadable one is logged, counted in
+`dhcplb_backend_health_state_file_errors_total`, and the relay starts with every
+backend up. The relay refuses to start if the file's directory cannot be
+written, and after a failed save it retries on the next applied report.
+
+#### Backend status
+
+The same listener serves `GET /v1/status`, the **one route that needs no
+token**. It is read-only and exists so a health check on the relay's host -- an
+anycast manager deciding whether to withdraw the VIP -- can ask "is there any
+backend left?" without holding the DHCPLB secret. It reveals tier names and
+member counts but no addresses; bind `-health-addr` to loopback if even that
+should stay on the host.
+
+```console
+$ curl -s http://127.0.0.1:9200/v1/status
+{"family":4,"groups":[{"kind":"pool","name":"stable","members":2,"down":2},
+ {"kind":"pool","name":"rc","members":0,"down":0},
+ {"kind":"tier","name":"kea-a","members":1,"down":1}],
+ "members":3,"down":3,"all_down":true}
+```
+
+`groups` lists the stable pool, the RC pool, then every tier sorted by name
+(fan-out tiers included; tiers are listed only by the PostgreSQL store --
+file-sourcer tiers are not enumerated). `members` and `down` count **distinct**
+backends across all groups, so one in a pool and a tier counts once.
+`all_down` is true only when there is at least one member and every one is
+marked down; a backend nobody has reported on is up, so an unchecked backend
+always keeps it false. Before the first config loads, or while the sourcer
+cannot answer, the route returns **503** -- a reader must treat that as "no
+answer", never as healthy.
+
+**Known limits.** Ordering trusts the sidecar's clock. A report dated in the
+future wins against every later one, across restarts -- post a report with a
+later `observed_at`, or stop the relay and remove the state file. A stuck mark
+is visible in `dhcplb_backend_up` and the GET.
+
+| Metric | Meaning |
+|---|---|
+| `dhcplb_selection_server_id_total{result}` | Packets carrying option 54: `named`, `unknown` (names no backend in the list, e.g. RFC 5107 server-id-override), `down` |
+| `dhcplb_selection_fanout_total` | Packets routed to a fan-out tier, once per packet |
+| `dhcplb_selection_all_down_total{kind,name,action}` | Packets that met a group whose every member is marked down, by policy applied |
+| `dhcplb_backend_up{backend}` | 1 up, 0 down, for every backend reported on |
+| `dhcplb_backend_health_reports_total{result}` | Reports by `result` (`applied`, `stale`, `ignored`) |
+| `dhcplb_backend_health_state_file_errors_total{op}` | State file failures: `load` (started with every backend up), `save` |
+| `dhcplb_backend_group_members{kind,name}` | Backends in each pool and tier (only with `-health-addr`) |
+| `dhcplb_backend_group_down{kind,name}` | Of those, how many are marked down |
+| `dhcplb_backends_all_down` | 1 when `/v1/status` reports `all_down`, else 0 |
 
 ## Throttling
 

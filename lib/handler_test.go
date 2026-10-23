@@ -11,10 +11,15 @@ import (
 	"fmt"
 	"math/rand"
 	"net"
+	"reflect"
 	"testing"
 
 	"github.com/insomniacslk/dhcp/dhcpv6"
 	"github.com/meta/dhcplb/lib/lpm"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 const (
@@ -88,17 +93,18 @@ func mustMAC(t *testing.T, s string) net.HardwareAddr {
 	return m
 }
 
-// assertServer checks the selected server has the expected address (or is nil).
-func assertServer(t *testing.T, got *DHCPServer, gotErr error, wantIP string) {
+// assertServer checks selection produced exactly one server with the expected
+// address.
+func assertServer(t *testing.T, got []*DHCPServer, gotErr error, wantIP string) {
 	t.Helper()
 	if gotErr != nil {
 		t.Fatalf("selectDestinationServer returned error: %s", gotErr)
 	}
-	if got == nil {
-		t.Fatalf("expected server %s, got nil", wantIP)
+	if len(got) != 1 {
+		t.Fatalf("expected one server %s, got %d: %v", wantIP, len(got), got)
 	}
-	if got.Address.String() != wantIP {
-		t.Fatalf("expected server %s, got %s", wantIP, got.Address)
+	if got[0].Address.String() != wantIP {
+		t.Fatalf("expected server %s, got %s", wantIP, got[0].Address)
 	}
 }
 
@@ -337,14 +343,14 @@ func TestSubnetSelectionMatchesLinearOracle(t *testing.T) {
 			}
 		}
 
-		server, err := selectDestinationServer(cfg, &DHCPMessage{
+		servers, err := selectDestinationServer(cfg, &DHCPMessage{
 			Mac: mustMAC(t, "aa:bb:cc:dd:ee:ff"), GatewayIP: gw,
 		})
 		if err != nil {
 			t.Fatalf("iter %d gw %s: %s", iter, gw, err)
 		}
-		if server.Address.String() != want {
-			t.Fatalf("iter %d gw %s: routed to %s, oracle says %s", iter, gw, server.Address, want)
+		if len(servers) != 1 || servers[0].Address.String() != want {
+			t.Fatalf("iter %d gw %s: routed to %v, oracle says %s", iter, gw, servers, want)
 		}
 	}
 }
@@ -547,4 +553,199 @@ func TestSelectCIDRWithNoOverrideSource(t *testing.T) {
 	}
 	server, err := selectDestinationServer(cfg, msg)
 	assertServer(t, server, err, "10.0.0.99")
+}
+
+// fakeTierSourcer resolves tiers, members and mode from a preset map.
+type fakeTierSourcer struct {
+	tiers map[string]TierInfo
+}
+
+func (f *fakeTierSourcer) GetStableServers() ([]*DHCPServer, error) { return nil, nil }
+func (f *fakeTierSourcer) GetRCServers() ([]*DHCPServer, error)     { return nil, nil }
+func (f *fakeTierSourcer) GetServersFromTier(tier string) ([]*DHCPServer, error) {
+	return f.tiers[tier].Servers, nil
+}
+func (f *fakeTierSourcer) GetTier(tier string) (TierInfo, error) {
+	info, ok := f.tiers[tier]
+	if !ok {
+		return TierInfo{}, fmt.Errorf("tier %q not found", tier)
+	}
+	return info, nil
+}
+
+func pair() []*DHCPServer {
+	return []*DHCPServer{
+		NewDHCPServer("a", net.ParseIP("10.0.0.31"), 67),
+		NewDHCPServer("b", net.ParseIP("10.0.0.32"), 67),
+	}
+}
+
+func fanOutConfig(t *testing.T, fanOut bool) (*Config, *SelectionMetrics) {
+	t.Helper()
+	m := NewSelectionMetrics(prometheus.NewRegistry(), "relay1", 4)
+	return &Config{
+		Version:     4,
+		Algorithm:   &fakeAlgo{lbServer: NewDHCPServer("lb", net.ParseIP("10.0.0.99"), 67)},
+		HostSourcer: &fakeTierSourcer{tiers: map[string]TierInfo{"isc": {Servers: pair(), FanOut: fanOut}}},
+		Selection:   m,
+		Overrides:   map[string]Override{"12:34:56:78:90:ab": {Tier: "isc"}},
+		SubnetOverrides: subnetTrie(t, 4,
+			SubnetOverride{Network: cidr(t, "10.77.0.0/24"), Override: Override{Tier: "isc"}},
+			SubnetOverride{Network: cidr(t, "10.1.0.0/16"), Override: Override{Tier: "isc"}},
+		),
+	}, m
+}
+
+func ipsOf(servers []*DHCPServer) []string {
+	out := make([]string, 0, len(servers))
+	for _, s := range servers {
+		out = append(out, s.Address.String())
+	}
+	return out
+}
+
+// Every stage that resolves to a fan-out tier must fan out.
+func TestSelectFanOutTierFromEveryStage(t *testing.T) {
+	for name, msg := range map[string]*DHCPMessage{
+		"mac":    {Mac: mustMAC(t, "12:34:56:78:90:ab")},
+		"cidr":   {Mac: mustMAC(t, "aa:bb:cc:dd:ee:ff"), GatewayIP: net.ParseIP("172.30.0.1"), SubnetCIDR: cidr(t, "10.77.0.0/24")},
+		"giaddr": {Mac: mustMAC(t, "aa:bb:cc:dd:ee:ff"), GatewayIP: net.ParseIP("10.1.2.3")},
+	} {
+		cfg, m := fanOutConfig(t, true)
+		got, err := selectDestinationServer(cfg, msg)
+		if err != nil {
+			t.Fatalf("%s: %s", name, err)
+		}
+		if want := []string{"10.0.0.31", "10.0.0.32"}; !reflect.DeepEqual(ipsOf(got), want) {
+			t.Fatalf("%s: got %v, want every member %v", name, ipsOf(got), want)
+		}
+		if n := testutil.ToFloat64(m.fanout); n != 1 {
+			t.Fatalf("%s: fanout counted %v times, want 1", name, n)
+		}
+	}
+}
+
+// A balance tier from a TierSourcer still picks one member through the algorithm.
+func TestSelectBalanceTierViaTierSourcer(t *testing.T) {
+	cfg, m := fanOutConfig(t, false)
+	got, err := selectDestinationServer(cfg, &DHCPMessage{Mac: mustMAC(t, "12:34:56:78:90:ab")})
+	assertServer(t, got, err, "10.0.0.31") // fakeAlgo picks list[0]
+	if n := testutil.ToFloat64(m.fanout); n != 0 {
+		t.Fatalf("fanout counted %v for a balance tier", n)
+	}
+}
+
+// The returned slice is the caller's; changing it must not touch the snapshot.
+func TestSelectFanOutReturnsACopy(t *testing.T) {
+	cfg, _ := fanOutConfig(t, true)
+	got, err := selectDestinationServer(cfg, &DHCPMessage{Mac: mustMAC(t, "12:34:56:78:90:ab")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got[0] = nil
+	info, _ := cfg.HostSourcer.(TierSourcer).GetTier("isc")
+	if info.Servers[0] == nil {
+		t.Fatal("selection handed out the sourcer's own slice")
+	}
+}
+
+func TestSelectUnknownTierViaTierSourcerDropsPacket(t *testing.T) {
+	cfg, _ := fanOutConfig(t, true)
+	cfg.Overrides = map[string]Override{"12:34:56:78:90:ab": {Tier: "missing"}}
+	if _, err := selectDestinationServer(cfg, &DHCPMessage{Mac: mustMAC(t, "12:34:56:78:90:ab")}); err == nil {
+		t.Fatal("an unknown tier must be an error")
+	}
+}
+
+// tierAllDownConfig routes MAC 12:34:56:78:90:ab to tier "isc" (pair(), all
+// marked down) under rendezvous, whose stable pool is lb 10.0.0.99.
+func tierAllDownConfig(t *testing.T, policy AllDownPolicy, markAll bool) (*Config, *SelectionMetrics) {
+	t.Helper()
+	members := pair()
+	state := NewBackendState()
+	markDown(state, members[0])
+	if markAll {
+		markDown(state, members[1])
+	}
+	m := NewSelectionMetrics(prometheus.NewRegistry(), "relay1", 4)
+	algo := new(rendezvous)
+	algo.attach(state, m)
+	require.NoError(t, algo.UpdateStableServerList([]*DHCPServer{NewDHCPServer("lb", net.ParseIP("10.0.0.99"), 67)}))
+	return &Config{
+		Version:     4,
+		Algorithm:   algo,
+		Backends:    state,
+		Selection:   m,
+		HostSourcer: &fakeTierSourcer{tiers: map[string]TierInfo{"isc": {Servers: members, AllDown: policy}}},
+		Overrides:   map[string]Override{"12:34:56:78:90:ab": {Tier: "isc"}},
+	}, m
+}
+
+func tierMsg(t *testing.T) *DHCPMessage {
+	return &DHCPMessage{Mac: mustMAC(t, "12:34:56:78:90:ab"), XID: []byte{1, 2, 3, 4}, ClientID: []byte{1}}
+}
+
+func TestTierAllDownClosedDrops(t *testing.T) {
+	cfg, m := tierAllDownConfig(t, AllDownClosed, true)
+	_, err := selectDestinationServer(cfg, tierMsg(t))
+	require.ErrorIs(t, err, errAllDown)
+	assert.Equal(t, 1.0, testutil.ToFloat64(m.allDown.WithLabelValues("tier", "isc", "closed")))
+}
+
+func TestTierAllDownFallThroughContinues(t *testing.T) {
+	cfg, m := tierAllDownConfig(t, AllDownFallThrough, true)
+	got, err := selectDestinationServer(cfg, tierMsg(t))
+	assertServer(t, got, err, "10.0.0.99")
+	assert.Equal(t, 1.0, testutil.ToFloat64(m.stage.WithLabelValues(stageBalance)))
+	assert.Equal(t, 0.0, testutil.ToFloat64(m.stage.WithLabelValues(stageMAC)))
+	assert.Equal(t, 1.0, testutil.ToFloat64(m.allDown.WithLabelValues("tier", "isc", "fallthrough")))
+}
+
+func TestTierAllDownOpenPicksMember(t *testing.T) {
+	cfg, m := tierAllDownConfig(t, "", true) // unset reads as open
+	got, err := selectDestinationServer(cfg, tierMsg(t))
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	assert.Contains(t, []string{"10.0.0.31", "10.0.0.32"}, got[0].Address.String())
+	assert.Equal(t, 1.0, testutil.ToFloat64(m.allDown.WithLabelValues("tier", "isc", "open")))
+}
+
+func TestTierNotAllDownIgnoresPolicy(t *testing.T) {
+	cfg, m := tierAllDownConfig(t, AllDownClosed, false)
+	got, err := selectDestinationServer(cfg, tierMsg(t))
+	assertServer(t, got, err, "10.0.0.32") // the one left up
+	assert.Equal(t, 0, testutil.CollectAndCount(m.allDown))
+}
+
+func TestTierAllDownIgnoredWithoutRendezvous(t *testing.T) {
+	cfg, m := tierAllDownConfig(t, AllDownClosed, true)
+	cfg.Algorithm = &fakeAlgo{lbServer: NewDHCPServer("lb", net.ParseIP("10.0.0.99"), 67)}
+	got, err := selectDestinationServer(cfg, tierMsg(t))
+	assertServer(t, got, err, "10.0.0.31") // fakeAlgo picks list[0]; health not consulted
+	assert.Equal(t, 0, testutil.CollectAndCount(m.allDown))
+}
+
+func TestFanOutTierIgnoresAllDown(t *testing.T) {
+	cfg, _ := tierAllDownConfig(t, AllDownClosed, true)
+	cfg.HostSourcer = &fakeTierSourcer{tiers: map[string]TierInfo{
+		"isc": {Servers: pair(), FanOut: true, AllDown: AllDownClosed},
+	}}
+	got, err := selectDestinationServer(cfg, tierMsg(t))
+	require.NoError(t, err)
+	assert.Len(t, got, 2)
+}
+
+// A packet can meet the same all-down tier at several stages (MAC, option 118
+// and giaddr all resolving to it). The counter is per packet, so it counts once.
+func TestTierAllDownCountedOncePerPacket(t *testing.T) {
+	cfg, m := tierAllDownConfig(t, AllDownFallThrough, true)
+	cfg.SubnetOverrides = subnetTrie(t, 4,
+		SubnetOverride{Network: cidr(t, "10.0.0.0/24"), Override: Override{Tier: "isc"}},
+	)
+	msg := tierMsg(t)
+	msg.SubnetCIDR = cidr(t, "10.0.0.0/24")
+	msg.GatewayIP = net.ParseIP("10.0.0.5")
+	got, err := selectDestinationServer(cfg, msg)
+	assertServer(t, got, err, "10.0.0.99") // every stage fell through to balance
+	assert.Equal(t, 1.0, testutil.ToFloat64(m.allDown.WithLabelValues("tier", "isc", "fallthrough")))
 }

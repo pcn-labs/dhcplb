@@ -119,7 +119,7 @@ func (ix *rebuildIndex) build(version int64) (*Snapshot, error) {
 
 	snap := &Snapshot{
 		Rules:   trie,
-		Tiers:   make(map[string][]*dhcplb.DHCPServer),
+		Tiers:   make(map[string]dhcplb.TierInfo),
 		Version: version,
 	}
 
@@ -163,7 +163,11 @@ func (ix *rebuildIndex) build(version int64) (*Snapshot, error) {
 			continue
 		}
 		if members := byTierID[id]; len(members) > 0 {
-			snap.Tiers[tier.Name] = members
+			snap.Tiers[tier.Name] = dhcplb.TierInfo{
+				Servers: members,
+				FanOut:  tier.Mode == TierModeFanOut && ix.family == 4,
+				AllDown: dhcplb.AllDownPolicy(tier.AllDown),
+			}
 		}
 	}
 

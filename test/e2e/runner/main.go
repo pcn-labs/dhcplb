@@ -40,10 +40,10 @@ type record struct {
 // The expected backends map to the static IPs configured in docker-compose.yml
 // and referenced from overrides.json / hosts-v4.txt:
 //
-//	backend1   172.28.0.11   (MAC override target; also expired /26 target)
-//	backend2   172.28.0.12   (subnet 10.1.2.0/25 target)
-//	backend3   172.28.0.13   (subnet 10.0.0.0/8 and exact 10.77.0.0/24 target)
-//	backend-lb 172.28.0.14   (load-balanced default via hosts-v4.txt)
+//	backend1   172.29.0.11   (MAC override target; also expired /26 target)
+//	backend2   172.29.0.12   (subnet 10.1.2.0/25 target)
+//	backend3   172.29.0.13   (subnet 10.0.0.0/8 and exact 10.77.0.0/24 target)
+//	backend-lb 172.29.0.14   (load-balanced default via hosts-v4.txt)
 var cases = []testCase{
 	// MAC override wins regardless of giaddr (giaddr here matches no subnet).
 	{"mac-override", "02:00:00:00:00:aa", "172.30.0.5", 0x1001, "backend1", "", ""},

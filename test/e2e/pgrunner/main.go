@@ -15,10 +15,13 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -32,11 +35,14 @@ import (
 const appliedVersionMetric = "dhcplb_overrides_applied_version"
 
 type testCase struct {
-	name        string
-	mac         string
-	giaddr      string
-	xid         uint32
-	wantBackend string
+	name   string
+	mac    string
+	giaddr string
+	xid    uint32
+	// want is the set of backends the packet must reach. With anyOne it must
+	// reach exactly one of them.
+	want   []string
+	anyOne bool
 }
 
 type record struct {
@@ -49,22 +55,36 @@ type record struct {
 // Phase 1: routing as seeded in pg-seed.sql. Every expectation here is served
 // from the database except the MAC override, which stays file-based.
 var baseline = []testCase{
-	{"mac-override", "02:00:00:00:00:aa", "172.30.0.5", 0x2001, "backend1"},
-	{"tier-/25", "02:00:00:00:00:01", "10.1.2.5", 0x2002, "backend2"},
-	{"tier-/8", "02:00:00:00:00:02", "10.9.9.9", 0x2003, "backend3"},
-	{"lb-default", "02:00:00:00:00:03", "172.31.0.9", 0x2004, "backend-lb"},
+	{"mac-override", "02:00:00:00:00:aa", "172.30.0.5", 0x2001, []string{"backend1"}, false},
+	{"tier-/25", "02:00:00:00:00:01", "10.1.2.5", 0x2002, []string{"backend2"}, false},
+	{"tier-/8", "02:00:00:00:00:02", "10.9.9.9", 0x2003, []string{"backend3"}, false},
+	{"lb-default", "02:00:00:00:00:03", "172.31.0.9", 0x2004, []string{"backend-lb"}, false},
 	// The expired /26 is loaded but rejected per request, so the live /25 applies.
-	{"expired-fallthrough", "02:00:00:00:00:04", "10.1.2.6", 0x2005, "backend2"},
+	{"expired-fallthrough", "02:00:00:00:00:04", "10.1.2.6", 0x2005, []string{"backend2"}, false},
+	// A fan-out tier: one DISCOVER reaches both members.
+	{"fanout-tier", "02:00:00:00:00:08", "10.3.0.5", 0x2006, []string{"backend1", "backend2"}, false},
+	// A balance tier of the same two: exactly one of them.
+	{"balance-tier", "02:00:00:00:00:09", "10.4.0.5", 0x2007, []string{"backend1", "backend2"}, true},
 }
 
 // Phase 2: the same relay, after the database has been changed underneath it.
 var afterMutation = []testCase{
 	// 10.1.2.0/25 was retargeted from tier t2 to tier t3.
-	{"retargeted-/25", "02:00:00:00:00:05", "10.1.2.5", 0x2101, "backend3"},
+	{"retargeted-/25", "02:00:00:00:00:05", "10.1.2.5", 0x2101, []string{"backend3"}, false},
 	// A brand new rule appeared.
-	{"added-rule", "02:00:00:00:00:06", "10.5.0.5", 0x2102, "backend1"},
+	{"added-rule", "02:00:00:00:00:06", "10.5.0.5", 0x2102, []string{"backend1"}, false},
 	// The /8 was deleted, so its traffic falls through to load balancing.
-	{"deleted-rule", "02:00:00:00:00:07", "10.9.9.9", 0x2103, "backend-lb"},
+	{"deleted-rule", "02:00:00:00:00:07", "10.9.9.9", 0x2103, []string{"backend-lb"}, false},
+	// Tier sw was switched from balance to fanout.
+	{"switched-to-fanout", "02:00:00:00:00:0a", "10.4.0.6", 0x2104, []string{"backend1", "backend2"}, false},
+	// backend1 was marked down through the health API, so every hc
+	// transaction goes to backend2. Six xids: a chance pass is 1 in 64.
+	{"health-down-1", "02:00:00:00:00:0b", "10.6.0.11", 0x2105, []string{"backend2"}, false},
+	{"health-down-2", "02:00:00:00:00:0c", "10.6.0.12", 0x2106, []string{"backend2"}, false},
+	{"health-down-3", "02:00:00:00:00:0d", "10.6.0.13", 0x2107, []string{"backend2"}, false},
+	{"health-down-4", "02:00:00:00:00:0e", "10.6.0.14", 0x2108, []string{"backend2"}, false},
+	{"health-down-5", "02:00:00:00:00:0f", "10.6.0.15", 0x2109, []string{"backend2"}, false},
+	{"health-down-6", "02:00:00:00:00:10", "10.6.0.16", 0x210a, []string{"backend2"}, false},
 }
 
 func main() {
@@ -101,8 +121,9 @@ func main() {
 	waitForAppliedVersion(ctx, metricsURL, mutated)
 
 	failures += runPhase(conn, "after mutation", afterMutation)
+	failures += checkHealthAPI(ctx)
 
-	total := len(baseline) + len(afterMutation)
+	total := len(baseline) + len(afterMutation) + 1
 	if failures > 0 {
 		fmt.Printf("\n%d/%d cases FAILED\n", failures, total)
 		os.Exit(1)
@@ -127,6 +148,24 @@ func mutate(ctx context.Context, pool *pgxpool.Pool) {
 	exec(ctx, pool, `
 		UPDATE dhcplb_subnet_override SET deleted_at = now() WHERE prefix = '10.0.0.0/8'`)
 	fmt.Println("  deleted 10.0.0.0/8")
+
+	exec(ctx, pool, `UPDATE dhcplb_tier SET mode = 'fanout' WHERE name = 'sw' AND family = 4`)
+	fmt.Println("  switched tier sw to fanout")
+
+	postHealth(ctx, "172.29.0.11", "down")
+	fmt.Println("  marked backend1 (172.29.0.11:67) down via the health API")
+}
+
+// postHealth reports one backend's state through the relay's health API, the
+// way the sidecar does: one report, sent when a verdict flips.
+func postHealth(ctx context.Context, address, state string) {
+	url, token := os.Getenv("DHCPLB_HEALTH_URL"), os.Getenv("DHCPLB_HEALTH_TOKEN")
+	body := fmt.Sprintf(`{"reports": [{"address": %q, "port": 67, "state": %q, "observed_at": %q}]}`,
+		address, state, time.Now().UTC().Format(time.RFC3339Nano))
+	code, resp := call(ctx, http.MethodPost, url, token, body)
+	if code != http.StatusOK || !strings.Contains(resp, `"applied":1`) {
+		fatalf("health POST for %s returned %d %s", address, code, resp)
+	}
 }
 
 // runPhase sends every case in a phase, polls for the recordings and reports.
@@ -134,10 +173,10 @@ func runPhase(conn net.Conn, phase string, cases []testCase) int {
 	fmt.Printf("\n=== %s ===\n", phase)
 
 	deadline := time.Now().Add(30 * time.Second)
-	var seen map[string]record
+	var seen map[string]map[string]bool
 	for {
 		for _, c := range cases {
-			if _, ok := seen[xidString(c.xid)]; ok {
+			if settled(seen[xidString(c.xid)], c) {
 				continue
 			}
 			pkt, err := buildDiscover(c)
@@ -158,18 +197,13 @@ func runPhase(conn net.Conn, phase string, cases []testCase) int {
 
 	failures := 0
 	for _, c := range cases {
-		rec, ok := seen[xidString(c.xid)]
-		switch {
-		case !ok:
-			fmt.Printf("FAIL %-22s xid=0x%04x: no backend recorded this packet\n", c.name, c.xid)
+		got := seen[xidString(c.xid)]
+		if why := verdict(got, c); why != "" {
+			fmt.Printf("FAIL %-22s xid=0x%04x: %s\n", c.name, c.xid, why)
 			failures++
-		case rec.Backend != c.wantBackend:
-			fmt.Printf("FAIL %-22s xid=0x%04x: routed to %s, expected %s\n",
-				c.name, c.xid, rec.Backend, c.wantBackend)
-			failures++
-		default:
-			fmt.Printf("PASS %-22s xid=0x%04x: routed to %s\n", c.name, c.xid, rec.Backend)
+			continue
 		}
+		fmt.Printf("PASS %-22s xid=0x%04x: reached %v\n", c.name, c.xid, keys(got))
 	}
 	return failures
 }
@@ -274,18 +308,60 @@ func xidString(xid uint32) string {
 	return t.String()
 }
 
-func allSeen(seen map[string]record, cases []testCase) bool {
-	for _, c := range cases {
-		if _, ok := seen[xidString(c.xid)]; !ok {
+// settled reports whether a case has seen everything it is waiting for.
+func settled(seen map[string]bool, c testCase) bool {
+	if c.anyOne {
+		return len(seen) > 0
+	}
+	for _, b := range c.want {
+		if !seen[b] {
 			return false
 		}
 	}
 	return true
 }
 
-// readRecords reads every /data/*.jsonl file and returns a map of xid -> record.
-func readRecords(dir string) map[string]record {
-	out := map[string]record{}
+func allSeen(seen map[string]map[string]bool, cases []testCase) bool {
+	for _, c := range cases {
+		if !settled(seen[xidString(c.xid)], c) {
+			return false
+		}
+	}
+	return true
+}
+
+// verdict returns "" for a pass or why the case failed.
+func verdict(seen map[string]bool, c testCase) string {
+	got := keys(seen)
+	switch {
+	case len(got) == 0:
+		return "no backend recorded this packet"
+	case c.anyOne:
+		if len(got) != 1 || !slices.Contains(c.want, got[0]) {
+			return fmt.Sprintf("reached %v, expected exactly one of %v", got, c.want)
+		}
+	default:
+		want := append([]string(nil), c.want...)
+		sort.Strings(want)
+		if !slices.Equal(got, want) {
+			return fmt.Sprintf("reached %v, expected %v", got, want)
+		}
+	}
+	return ""
+}
+
+func keys(m map[string]bool) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// readRecords reads every /data/*.jsonl file and returns xid -> backends seen.
+func readRecords(dir string) map[string]map[string]bool {
+	out := map[string]map[string]bool{}
 	matches, _ := filepath.Glob(filepath.Join(dir, "*.jsonl"))
 	for _, path := range matches {
 		data, err := os.ReadFile(path)
@@ -300,10 +376,73 @@ func readRecords(dir string) map[string]record {
 			if err := json.Unmarshal([]byte(line), &r); err != nil {
 				continue
 			}
-			out[r.XID] = r
+			if out[r.XID] == nil {
+				out[r.XID] = map[string]bool{}
+			}
+			out[r.XID][r.Backend] = true
 		}
 	}
 	return out
+}
+
+// checkHealthAPI drives the HTTP intake: no token is refused, a POST applies,
+// and the GET shows both marks.
+func checkHealthAPI(ctx context.Context) int {
+	url, token := os.Getenv("DHCPLB_HEALTH_URL"), os.Getenv("DHCPLB_HEALTH_TOKEN")
+	fmt.Println("\n=== health API ===")
+	failures := 0
+	fail := func(format string, args ...any) {
+		fmt.Printf("FAIL health-api: "+format+"\n", args...)
+		failures++
+	}
+
+	if code, _ := call(ctx, http.MethodGet, url, "", ""); code != http.StatusUnauthorized {
+		fail("GET without a token returned %d, want 401", code)
+	}
+
+	body := fmt.Sprintf(`{"reports": [{"address": "172.29.0.12", "port": 67, "state": "down", "observed_at": %q}]}`,
+		time.Now().UTC().Format(time.RFC3339Nano))
+	code, resp := call(ctx, http.MethodPost, url, token, body)
+	if code != http.StatusOK || !strings.Contains(resp, `"applied":1`) {
+		fail("POST returned %d %s, want 200 with applied 1", code, resp)
+	}
+
+	code, resp = call(ctx, http.MethodGet, url, token, "")
+	if code != http.StatusOK {
+		fail("GET returned %d", code)
+	}
+	for _, want := range []string{
+		`"address":"172.29.0.12","port":67,"state":"down"`,
+		`"address":"172.29.0.11","port":67,"state":"down"`,
+	} {
+		if !strings.Contains(resp, want) {
+			fail("GET body %s lacks %s", resp, want)
+		}
+	}
+	if strings.Contains(resp, `"source"`) {
+		fail("GET body %s still carries a source field", resp)
+	}
+	if failures == 0 {
+		fmt.Println("PASS health-api: token enforced, POST applied, GET lists both marks")
+	}
+	return failures
+}
+
+func call(ctx context.Context, method, url, token, body string) (int, string) {
+	req, err := http.NewRequestWithContext(ctx, method, url, strings.NewReader(body))
+	if err != nil {
+		fatalf("build %s %s: %s", method, url, err)
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		fatalf("%s %s: %s", method, url, err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(b)
 }
 
 func env(name, fallback string) string {
