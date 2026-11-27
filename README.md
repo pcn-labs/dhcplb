@@ -1,3 +1,32 @@
+# dhcplb (PCN fork)
+
+> **This is a fork of [meta/dhcplb](https://github.com/meta/dhcplb),
+> maintained by PC Network Inc.** It is not affiliated with or endorsed by the
+> original authors. For issues with this fork, please open them here rather than upstream.
+
+## Why this fork exists
+
+We run dhcplb as an anycast DHCPv4 relay in front of failover pairs of DHCP
+servers, which needs routing by client subnet that can be changed live, and
+backend selection that knows which servers are up. This fork adds subnet
+overrides (from a file or PostgreSQL), RFC 3011 option 118 routing, listening
+on several anycast VIPs, a health-aware DHCPv4 balancing algorithm with fan-out
+tiers, Prometheus metrics and a container image.
+
+## Changes from upstream
+
+See [FORK.md](FORK.md).
+
+## Upstream sync
+
+Based on upstream `main` at commit
+[`3504b46`](https://github.com/meta/dhcplb/commit/3504b46) (2026-11-19).
+Upstream publishes no releases or tags.
+
+---
+
+*Original README follows.*
+
 # What is dhcplb?
 
 `dhcplb` is Facebook's implementation of:
